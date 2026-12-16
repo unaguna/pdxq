@@ -1,0 +1,202 @@
+//! Concrete syntax tree (CST) for Clausewitz / PDX script files.
+//!
+//! The tree keeps everything that is needed to reproduce the source text
+//! byte for byte: whitespace, comments, line endings, quoting, operators,
+//! and the order of (possibly duplicated) keys.
+//!
+//! "Trivia" (whitespace, comments and stray tokens that the parser chose to
+//! tolerate) is stored as raw text in `Option<String>` fields.  `Some` means
+//! "write exactly this"; `None` means "use the default layout", which is what
+//! entries created by hand (or from JSON without layout information) get.
+
+/// A parsed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    /// Whether the file started with a UTF-8 byte order mark.
+    pub bom: bool,
+    /// How the file was decoded.
+    pub encoding: Encoding,
+    /// Line ending used for newly laid out text.
+    pub newline: String,
+    /// Indentation unit used for newly laid out text.
+    pub indent: String,
+    /// Top-level statements.
+    pub entries: Vec<Entry>,
+    /// Trivia after the last entry, up to the end of the file.
+    pub end: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    /// Not valid UTF-8: each byte was mapped to the code point of the same
+    /// value, so the bytes can be restored exactly.
+    Latin1,
+}
+
+/// One statement: `key op value`, or a bare `value` inside an array-like block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Trivia before the entry.
+    pub before: Option<String>,
+    pub key: Option<Key>,
+    pub value: Value,
+    /// Trivia after the value on the same line, only used for a trailing
+    /// comment (`a = b # comment`).  The newline itself is not included.
+    pub after: Option<String>,
+    /// Byte offset of the start of the entry in the source (0 when built by hand).
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub scalar: Scalar,
+    /// Trivia between the key and the operator (or the `{` when the operator
+    /// is implicit).
+    pub after_key: Option<String>,
+    pub op: Operator,
+    /// Trivia between the operator and the value.  Always empty when the
+    /// operator is implicit.
+    pub after_op: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    /// `foo { ... }` without `=`.
+    Implicit,
+    Eq,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Ne,
+    EqEq,
+    /// `?=`
+    Exists,
+}
+
+impl Operator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Operator::Implicit => "",
+            Operator::Eq => "=",
+            Operator::Lt => "<",
+            Operator::Gt => ">",
+            Operator::Le => "<=",
+            Operator::Ge => ">=",
+            Operator::Ne => "!=",
+            Operator::EqEq => "==",
+            Operator::Exists => "?=",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Operator> {
+        Some(match s {
+            "" => Operator::Implicit,
+            "=" => Operator::Eq,
+            "<" => Operator::Lt,
+            ">" => Operator::Gt,
+            "<=" => Operator::Le,
+            ">=" => Operator::Ge,
+            "!=" => Operator::Ne,
+            "==" => Operator::EqEq,
+            "?=" => Operator::Exists,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Scalar(Scalar),
+    Block(Block),
+    /// `rgb { 1 2 3 }`, `hsv { ... }` and similar.
+    Tagged {
+        tag: String,
+        after_tag: Option<String>,
+        block: Block,
+    },
+}
+
+/// A scalar token.  The text is kept exactly as written; for quoted scalars
+/// it is the raw text between the quotes, with escape sequences untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scalar {
+    pub text: String,
+    pub quoted: bool,
+}
+
+impl Scalar {
+    pub fn bare(text: impl Into<String>) -> Self {
+        Scalar {
+            text: text.into(),
+            quoted: false,
+        }
+    }
+
+    pub fn quoted(text: impl Into<String>) -> Self {
+        Scalar {
+            text: text.into(),
+            quoted: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Block {
+    pub entries: Vec<Entry>,
+    /// Trivia before the closing `}` (or before the end of the file when the
+    /// block is not closed).
+    pub close: Option<String>,
+    /// `false` when the file ended before the closing `}`.
+    pub closed: bool,
+}
+
+impl Block {
+    /// A block is laid out on one line by default when it holds only bare
+    /// scalars, like `color = { 1 2 3 }` or `countries = { GER ITA }`.
+    pub fn is_inline_style(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|e| e.key.is_none() && matches!(e.value, Value::Scalar(_)))
+    }
+}
+
+/// Tags that turn the block that follows them into a tagged value.
+pub const VALUE_TAGS: &[&str] = &["rgb", "hsv", "hsv360", "hex", "LIST"];
+
+pub fn is_value_tag(s: &str) -> bool {
+    VALUE_TAGS.iter().any(|t| t.eq_ignore_ascii_case(s))
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Document {
+            bom: false,
+            encoding: Encoding::Utf8,
+            newline: "\n".to_string(),
+            indent: "\t".to_string(),
+            entries: Vec::new(),
+            end: None,
+        }
+    }
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Converts a byte offset into a 1-based (line, column) pair.  The column
+/// counts characters.
+pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(src.len());
+    let before = &src[..offset];
+    let line = before.matches('\n').count() + 1;
+    let col = match before.rfind('\n') {
+        Some(i) => before[i + 1..].chars().count() + 1,
+        None => before.chars().count() + 1,
+    };
+    (line, col)
+}

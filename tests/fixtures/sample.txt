@@ -1,0 +1,21 @@
+﻿# Sample covering the syntax pdxq must keep intact
+@MIT_small_value = 1 # script constant
+
+focus_tree = {
+	id = GER_focus
+	focus = {
+		id = GER_a
+		cost = @MIT_small_value
+		available = {
+			date > 1939.1.1.12
+			check_variable = { enemies^num < 2 }
+			has_country_flag = "quoted \"flag\""
+		}
+	}
+	focus = { id = GER_b cost = -.15 } # duplicated key
+	color = rgb { 168 28 35 }
+	countries = { GER ITA JAP }
+	"PAN" = { 35 = { owner = var:5.owner } }
+	ideology = [IDEOLOGY]
+	empty = {}
+}
