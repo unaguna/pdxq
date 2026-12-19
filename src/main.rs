@@ -305,10 +305,10 @@ fn collect_json_inputs(files: &[PathBuf]) -> Vec<Option<PathBuf>> {
 /// Decodes a query file: UTF-8 (BOM optional) or UTF-16 with BOM.
 fn decode_query_file(bytes: &[u8]) -> Result<String, &'static str> {
     let utf16 = |rest: &[u8], from: fn([u8; 2]) -> u16| {
-        if !rest.len().is_multiple_of(2) {
+        let (pairs, []) = rest.as_chunks::<2>() else {
             return Err("invalid UTF-16");
-        }
-        let units = rest.chunks_exact(2).map(|c| from([c[0], c[1]]));
+        };
+        let units = pairs.iter().map(|&c| from(c));
         char::decode_utf16(units)
             .collect::<Result<String, _>>()
             .map_err(|_| "invalid UTF-16")
