@@ -38,6 +38,12 @@ struct Cli {
     /// the language.
     filter: Option<String>,
 
+    /// Query: read the query from FILE instead of the command line. All
+    /// positional arguments are then input files. The file may be UTF-8
+    /// (with or without BOM) or UTF-16 with BOM.
+    #[arg(short = 'f', long, value_name = "FILE", conflicts_with_all = ["to_json", "from_json"])]
+    from_file: Option<PathBuf>,
+
     /// Input files or directories ("-" or nothing for stdin).
     /// Directories are searched for .txt, .gui, .gfx, .mod and .asset files.
     files: Vec<PathBuf>,
@@ -296,8 +302,51 @@ fn collect_json_inputs(files: &[PathBuf]) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
+/// Decodes a query file: UTF-8 (BOM optional) or UTF-16 with BOM.
+fn decode_query_file(bytes: &[u8]) -> Result<String, &'static str> {
+    let utf16 = |rest: &[u8], from: fn([u8; 2]) -> u16| {
+        if !rest.len().is_multiple_of(2) {
+            return Err("invalid UTF-16");
+        }
+        let units = rest.chunks_exact(2).map(|c| from([c[0], c[1]]));
+        char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .map_err(|_| "invalid UTF-16")
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => std::str::from_utf8(rest).map(str::to_owned),
+        [0xFF, 0xFE, rest @ ..] => return utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return utf16(rest, u16::from_be_bytes),
+        _ => std::str::from_utf8(bytes).map(str::to_owned),
+    }
+    .map_err(|_| "not UTF-8; save the file as UTF-8")
+}
+
 fn run_query(cli: &Cli) -> io::Result<ExitCode> {
-    let Some(src) = cli.filter.as_deref() else {
+    let mut files = cli.files.clone();
+    let owned;
+    let src = if let Some(path) = &cli.from_file {
+        if let Some(f) = &cli.filter {
+            files.insert(0, PathBuf::from(f));
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("pdxq: {}: {e}", path.display());
+                return Ok(ExitCode::from(EXIT_USAGE));
+            }
+        };
+        owned = match decode_query_file(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("pdxq: {}: {e}", path.display());
+                return Ok(ExitCode::from(EXIT_USAGE));
+            }
+        };
+        owned.as_str()
+    } else if let Some(f) = cli.filter.as_deref() {
+        f
+    } else {
         eprintln!("pdxq: no query given; try 'pdxq .' or see --help");
         return Ok(ExitCode::from(EXIT_USAGE));
     };
@@ -344,7 +393,7 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
         run(&Val::Null, &mut out)?;
     } else {
         let mut inputs = Vec::new();
-        for path in collect_inputs(&cli.files)? {
+        for path in collect_inputs(&files)? {
             let name = path
                 .as_ref()
                 .map(|p| p.display().to_string())
