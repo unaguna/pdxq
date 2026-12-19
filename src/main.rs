@@ -1,4 +1,5 @@
 use clap::Parser;
+use pdxq::cst::LineIndex;
 use pdxq::json::{ToJsonOptions, from_json, to_json};
 use pdxq::query::{Env, Query, Val, output};
 use std::io::{self, Read, Write};
@@ -214,9 +215,10 @@ fn run_to_json(cli: &Cli) -> io::Result<bool> {
             }
         }
         let path_str = path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let lines = cli.with_location.then(|| LineIndex::new(&parsed.source));
         let opts = ToJsonOptions {
             trivia: !cli.no_trivia,
-            source: cli.with_location.then_some(parsed.source.as_str()),
+            lines: lines.as_ref(),
             path: path_str.as_deref(),
         };
         let json = to_json(&parsed.document, &opts);
