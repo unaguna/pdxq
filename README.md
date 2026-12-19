@@ -2,13 +2,13 @@
 
 Hearts of Iron IV などの Paradox 社ゲームで使われるスクリプト形式（Clausewitz / PDX script）を扱う、jq 風のコマンドラインツールです。
 
-現在は第 1 段階として **PDX script ⇄ JSON の変換器** を提供します。JSON に変換して既存の [jq](https://jqlang.org/) で検索・編集し、PDX script に書き戻せます。独自のクエリ言語は、同じパーサーの上に今後追加する予定です。
+HOI4 のファイルを **jq に似たクエリ言語で直接** 検索できます。重複キー、`date > 1939.1.1` のような演算子、エントリの順序をそのまま扱えます。PDX script ⇄ JSON の可逆変換器もあり、既存の [jq](https://jqlang.org/) で編集して書き戻すこともできます。
 
 ## 特長
 
+- **HOI4 向けのクエリ言語**：`.focus` は重複キーのすべてを順に返します。`op` で演算子（`>` など）を、`line` で行番号を取り出せます。
 - **可逆変換**：コメント・空行・インデント・CRLF・BOM・引用の有無を保持します。`--to-json` → `--from-json` で元のファイルとバイト単位で一致します（Kaiserreich の 5,381 ファイルで確認）。
 - **編集してもコメントが残る**：パーサーは具象構文木（CST）を作るので、jq で値を書き換えても他の部分の書式とコメントはそのままです。
-- **重複キーと順序**：`focus = {...}` の繰り返しなど、同じキーの出現をすべて順序どおりに保持します。
 - 演算子 `=` `<` `>`（と `<=` `>=` `!=` `==` `?=`）、`@定数`、`rgb { }` / `hsv { }` などの型タグ、日付 `1936.1.1`、`var:5.owner` や `[IDEOLOGY]` のような値に対応します。
 - 閉じていない `{`、余分な `}`、UTF-8 でないファイルも、内容を失わずに読み込み、警告を出します。
 
@@ -18,20 +18,103 @@ Hearts of Iron IV などの Paradox 社ゲームで使われるスクリプト�
 cargo install --git https://github.com/unaguna/pdxq
 ```
 
-## 使い方
+## クエリ
+
+```sh
+pdxq [オプション] '<クエリ>' [ファイルまたはディレクトリ...]
+```
+
+```sh
+# 全フォーカスの ID
+pdxq -r '.focus_tree.focus.id' common/national_focus/
+
+# 1939 年以降を条件にしている箇所（ファイル名と行番号付き）
+pdxq --with-location '..date | select(op == ">" and . >= 1939.1.1)' events/
+
+# コスト 10 以上のフォーカス
+pdxq -r '..focus | select(.cost >= 10) | .id' common/national_focus/
+
+# ID を指定してフォーカスを丸ごと表示（中のコメントも表示される）
+pdxq '..focus | select(.id == "GER_army_reform")' common/national_focus/
+
+# コストごとのフォーカス数
+pdxq -r '[..focus.cost] | group_by(.) | map("\(.[0])\t\(length)") | .[]' common/national_focus/germany.txt
+
+# 全ファイルをまとめて 1 回だけ実行する（-s）
+pdxq -s -r '[.[] | ..focus.id] | length' common/national_focus/
+```
+
+ディレクトリを指定すると、`.txt` `.gui` `.gfx` `.mod` `.asset` を再帰的に探します。ファイルごとにクエリを実行します。
+
+### エントリが流れる
+
+jq では JSON の値が流れますが、pdxq では **エントリ**（`key op value` の 1 文）が流れます。エントリは比較や計算では値として扱われ、`key` `op` `line` などの関数ではエントリそのものの情報を返します。
+
+| 書き方 | 意味 |
+| --- | --- |
+| `.` | 入力（ファイルのときはファイル全体） |
+| `.foo` / `."foo bar"` / `.35` | 子エントリのうちキーが `foo` のもの **すべて**（順序どおり） |
+| `.foo[n]` | n 番目の `foo`（0 から。負数は後ろから） |
+| `..` | 自分とすべての子孫 |
+| `..foo` | 任意の深さの `foo`（`.. \| .foo?`） |
+| `.[]` | ブロックの全エントリ（`{ GER ITA }` のようなキーのない値も） |
+| `.[n]` / `.foo.[n]` | ブロックの n 番目のエントリ |
+| `f?` | `f` のエラーを無視する |
+
+キーがないときは何も返しません（エラーにはなりません）。`focus = X` のようなスカラーのエントリに `.id` を付けても同様です。そのため `..focus | .id` は `prerequisite = { focus = X }` を自然に読み飛ばします。キーの大文字と小文字は区別します。
+
+### pdxq 独自の関数
+
+| 関数 | 結果 |
+| --- | --- |
+| `key` | キー（キーのない値では `null`） |
+| `op` | 演算子：`=` `>` `<` `>=` `<=` `!=` `==` `?=`、`foo { }` のように省略されていれば `""` |
+| `value` | 値。ブロックの場合は、キーを付けずに表示される |
+| `line` / `file` | 行番号とファイル名 |
+| `quoted` | 値が `"` で囲まれていたか |
+| `tag` | `rgb` `hsv` などの型タグ |
+| `parent` | 親のエントリ |
+| `keys` / `has("k")` | ブロック内のキーの配列（重複を含む）／キーがあるか |
+| `isblock` / `isscalar` | 値がブロックか／スカラーか |
+| `count(f)` | `f` の結果の個数 |
+
+### jq と同じもの
+
+`|` `,` `( )` `[f]`、`select` `empty` `not` `and` `or` `//`、`==` `!=` `<` `<=` `>` `>=`、`+ - * / %`、`if ... then ... elif ... else ... end`、`f as $x | ...`、`reduce`、`try ... catch ...`、文字列の埋め込み `"\(.id): \(.cost)"`、`length` `type` `first` `last` `first(f)` `last(f)` `limit(n; f)` `nth(n; f)` `isempty(f)` `range` `map` `add` `any` `all` `sort` `sort_by` `group_by` `unique` `unique_by` `min` `max` `min_by` `max_by` `tostring` `tonumber` `ascii_downcase` `ascii_upcase` `startswith` `endswith` `contains` `ltrimstr` `rtrimstr` `split` `join` `test("正規表現"; "i")` `floor` `ceil` `round` `abs` `error` `values` `recurse` `true` `false` `null`。
+
+関数定義（`def`）、オブジェクトの組み立て（`{a: 1}`）、書き換え（`=` `|=` `del` など）はまだ使えません。書き換えは次の段階で追加する予定です。
+
+### 値と比較
+
+- スカラーは書かれたとおりの文字列で保持します。比較と計算のときだけ解釈します。
+- 両方が数値として読めれば数値として比較します（`1.000 == 1` は真、`-.15 < 0` は真）。
+- 両方が日付（`1936.1.1`、`1939.1.1.12`）なら日付として比較します。
+- 数値と、数値でない文字列（`@COST` など）の大小比較は常に偽です。`select(.cost >= 10)` は定数を使っているフォーカスを返しません。
+- `yes` / `no` は `true` / `false` と等しいとみなします。ただし真偽の判定は jq と同じく `false` と `null` だけが偽で、`no` は真です。`select(.x == yes)` のように比べてください。
+- クエリの中の文字列は `"GER"` のように引用符で囲みます。数値 `10`、日付 `1939.1.1`、`yes`、`no` はそのまま書けます。
+
+### 出力
+
+| オプション | 説明 |
+| --- | --- |
+| （既定） | PDX script で出力する。エントリは `id = GER_a`、ブロックは中のコメントも含めて字下げを直して出力。配列は `{ ... }` |
+| `-r`, `--raw-output` | 文字列とスカラーのエントリを、キーと引用符なしの生のテキストで出力する |
+| `-j`, `--json` | JSON（`--to-json` と同じ形式）で出力する。`-c` で 1 行に |
+| `--with-location` | 結果の前に `ファイル:行: ` を付ける（`-j` では `line` と `path` を付ける） |
+| `-e`, `--exit-status` | 最後の結果が `false` か `null`、または結果がないとき終了コード 1 |
+| `-n`, `--null-input` | ファイルを読まず、`null` を入力にする |
+| `-s`, `--slurp` | 全ファイルの配列を入力にして 1 回だけ実行する |
+| `--arg 名前 値` | `$名前` に文字列を設定する |
+| `-q`, `--quiet` | パーサーの警告を表示しない |
+
+終了コードは jq に合わせています：構文エラーは 3、実行時エラーは 5、ファイルを読めないときは 2。
+
+## JSON への変換
 
 ```sh
 # JSON に変換（ファイル・ディレクトリ・標準入力）
 pdxq --to-json common/national_focus/germany.txt
 pdxq --to-json -c common/national_focus | jq ...
-
-# 全フォーカスの ID を列挙
-pdxq --to-json -c common/national_focus \
-  | jq -r '.entries[] | select(.key=="focus_tree") | .value[] | select(.key=="focus") | .value[] | select(.key=="id") | .value'
-
-# 1939 年以降を条件にしている箇所を、ファイル名と行番号付きで探す
-pdxq --to-json -c --with-location events \
-  | jq -r '.path as $p | .. | objects | select(.key=="date" and .op==">") | "\($p):\(.line): date > \(.value)"'
 
 # コストを 2 倍にして別ファイルに書き出す（コメントや書式は保持される）
 pdxq --to-json f.txt | jq '(.. | objects | select(.key=="cost") | .value) |= (tonumber * 2)' | pdxq --from-json > f2.txt
@@ -50,7 +133,7 @@ pdxq --to-json -c common/ideas | jq -c '...' | pdxq --from-json --write
 | `-w`, `--write` | `--from-json` で、各 JSON の `path` のファイルに書き込む |
 | `-q`, `--quiet` | 警告を表示しない |
 
-ディレクトリを指定すると、`.txt` `.gui` `.gfx` `.mod` `.asset` を再帰的に探します。`map/*.txt` の一部（CSV）や `localisation/*.yml` は Clausewitz 形式ではないので対象外です。
+`map/*.txt` の一部（CSV）や `localisation/*.yml` は Clausewitz 形式ではないので対象外です。
 
 ## JSON の形式
 

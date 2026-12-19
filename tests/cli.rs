@@ -65,3 +65,69 @@ fn no_mode_is_an_error() {
     let (_, _, ok) = pdxq(&[], b"");
     assert!(!ok);
 }
+
+fn code(args: &[&str], stdin: &[u8]) -> (String, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_pdxq"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            c.stdin.take().unwrap().write_all(stdin)?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap(),
+    )
+}
+
+#[test]
+fn query_outputs() {
+    let (out, err, c) = code(&["-r", ".focus_tree.focus.id", SAMPLE], b"");
+    assert_eq!((out.as_str(), c), ("GER_a\nGER_b\n", 0), "{err}");
+
+    let (out, _, _) = code(
+        &["--with-location", "..date | select(op == \">\")", SAMPLE],
+        b"",
+    );
+    assert_eq!(out, "tests/fixtures/sample.txt:10: date > 1939.1.1.12\n");
+
+    let (out, _, _) = code(&[".focus_tree.focus[1]", SAMPLE], b"");
+    assert_eq!(out, "focus = { id = GER_b cost = -.15 }\n");
+
+    let (out, _, _) = code(
+        &["-j", "-c", "..countries | value"],
+        b"a = { countries = { GER ITA } }",
+    );
+    assert_eq!(out, "[{\"value\":\"GER\"},{\"value\":\"ITA\"}]\n");
+
+    let (out, _, _) = code(&["-n", "-r", "--arg", "x", "GER", "\"\\($x)_a\""], b"");
+    assert_eq!(out, "GER_a\n");
+
+    let (out, _, _) = code(&["-s", "length", SAMPLE, SAMPLE], b"");
+    assert_eq!(out, "2\n");
+}
+
+#[test]
+fn query_exit_codes() {
+    assert_eq!(code(&["-e", ".nothing", SAMPLE], b"").2, 1);
+    assert_eq!(code(&["-e", "has(\"focus_tree\")", SAMPLE], b"").2, 0);
+    let (_, err, c) = code(&[".a |"], b"");
+    assert_eq!(c, 3);
+    assert!(err.contains("syntax error"), "{err}");
+    let (_, err, c) = code(&["1 | .x"], b"a = b");
+    assert_eq!(c, 5);
+    assert!(err.contains("error (<stdin>)"), "{err}");
+    assert_eq!(code(&[".", "no/such/file.txt"], b"").2, 2);
+}
+
+#[test]
+fn to_json_still_takes_the_first_argument_as_a_file() {
+    let (out, err, c) = code(&["--to-json", "-c", "--no-trivia", SAMPLE, SAMPLE], b"");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(out.lines().count(), 2);
+}

@@ -1,0 +1,341 @@
+//! Values that flow through a query.
+
+use crate::cst::{Block, Document, Entry, Value};
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+/// A parsed input file.
+#[derive(Debug)]
+pub struct Doc {
+    pub document: Document,
+    /// Decoded source text, for line numbers.
+    pub source: String,
+    /// File name (`None` for stdin).
+    pub path: Option<String>,
+}
+
+/// A reference to the whole file (empty path) or to one entry in it.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub doc: Rc<Doc>,
+    /// Indexes of the entries from the top level down to this one.
+    pub path: Rc<[usize]>,
+    /// Produced by `value`: the node stands for the entry's value, so it is
+    /// printed without its key.
+    pub as_value: bool,
+}
+
+impl Node {
+    pub fn root(doc: Rc<Doc>) -> Node {
+        Node {
+            doc,
+            path: Rc::from(Vec::new()),
+            as_value: false,
+        }
+    }
+
+    pub fn entry(&self) -> Option<&Entry> {
+        let (last, parents) = self.path.split_last()?;
+        let mut entries = &self.doc.document.entries;
+        for &i in parents {
+            entries = &block_of(&entries[i].value)?.entries;
+        }
+        entries.get(*last)
+    }
+
+    /// The entries of the block this node stands for (the file's top level
+    /// for the root).  `None` for a scalar entry.
+    pub fn children(&self) -> Option<&[Entry]> {
+        match self.entry() {
+            None => Some(&self.doc.document.entries),
+            Some(e) => block_of(&e.value).map(|b| b.entries.as_slice()),
+        }
+    }
+
+    pub fn child(&self, i: usize) -> Node {
+        let mut path = self.path.to_vec();
+        path.push(i);
+        Node {
+            doc: self.doc.clone(),
+            path: Rc::from(path),
+            as_value: false,
+        }
+    }
+
+    pub fn parent(&self) -> Option<Node> {
+        let (_, parents) = self.path.split_last()?;
+        Some(Node {
+            doc: self.doc.clone(),
+            path: Rc::from(parents),
+            as_value: false,
+        })
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.path.is_empty()
+    }
+
+    /// Nesting depth of the entry (0 for top-level entries).
+    pub fn depth(&self) -> usize {
+        self.path.len().saturating_sub(1)
+    }
+
+    pub fn line(&self) -> Option<usize> {
+        let e = self.entry()?;
+        Some(crate::cst::line_col(&self.doc.source, e.offset).0)
+    }
+
+    /// The text of a scalar entry.
+    pub fn scalar(&self) -> Option<&crate::cst::Scalar> {
+        match &self.entry()?.value {
+            Value::Scalar(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+pub fn block_of(v: &Value) -> Option<&Block> {
+    match v {
+        Value::Scalar(_) => None,
+        Value::Block(b) => Some(b),
+        Value::Tagged { block, .. } => Some(block),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Val {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(Rc<str>),
+    Arr(Rc<Vec<Val>>),
+    Node(Node),
+}
+
+/// A value with entries resolved to what they hold: what comparisons and
+/// arithmetic work on.
+pub enum Atom<'a> {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(&'a str),
+    Arr(&'a [Val]),
+    Block(&'a Node),
+}
+
+impl Val {
+    pub fn str(s: impl Into<Rc<str>>) -> Val {
+        Val::Str(s.into())
+    }
+
+    pub fn atom(&self) -> Atom<'_> {
+        match self {
+            Val::Null => Atom::Null,
+            Val::Bool(b) => Atom::Bool(*b),
+            Val::Num(n) => Atom::Num(*n),
+            Val::Str(s) => Atom::Str(s),
+            Val::Arr(a) => Atom::Arr(a),
+            Val::Node(n) => match n.scalar() {
+                Some(s) => Atom::Str(&s.text),
+                None => Atom::Block(n),
+            },
+        }
+    }
+
+    pub fn truthy(&self) -> bool {
+        !matches!(self, Val::Null | Val::Bool(false))
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self.atom() {
+            Atom::Null => "null",
+            Atom::Bool(_) => "boolean",
+            Atom::Num(_) => "number",
+            Atom::Str(_) => "string",
+            Atom::Arr(_) => "array",
+            Atom::Block(_) => "block",
+        }
+    }
+
+    /// The number this value stands for: a number, or a string that is
+    /// written as a number (`10`, `-.15`, `1.000`).
+    pub fn as_num(&self) -> Option<f64> {
+        match self.atom() {
+            Atom::Num(n) => Some(n),
+            Atom::Str(s) => parse_num(s),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_num(s: &str) -> Option<f64> {
+    let body = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let digits = |t: &str| t.bytes().all(|c| c.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// `1936.1.1` or `1936.1.1.12` as numbers.
+fn parse_date(s: &str) -> Option<Vec<u64>> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if !(3..=4).contains(&parts.len()) {
+        return None;
+    }
+    parts.iter().map(|p| p.parse().ok()).collect()
+}
+
+pub fn fmt_num(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+fn is_yes(s: &str) -> Option<bool> {
+    match s {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Equality for `==`: numbers by value (`1.000 == 1`), `yes`/`no` equal to
+/// `true`/`false`, blocks by content.
+pub fn equal(a: &Val, b: &Val) -> bool {
+    if let (Some(x), Some(y)) = (a.as_num(), b.as_num()) {
+        return x == y;
+    }
+    match (a.atom(), b.atom()) {
+        (Atom::Null, Atom::Null) => true,
+        (Atom::Bool(x), Atom::Bool(y)) => x == y,
+        (Atom::Bool(x), Atom::Str(s)) | (Atom::Str(s), Atom::Bool(x)) => is_yes(s) == Some(x),
+        (Atom::Str(x), Atom::Str(y)) => x == y,
+        (Atom::Arr(x), Atom::Arr(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q))
+        }
+        (Atom::Block(x), Atom::Block(y)) => match (x.children(), y.children()) {
+            (Some(p), Some(q)) => entries_equal(p, q),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn entries_equal(a: &[Entry], b: &[Entry]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            let keys = match (&x.key, &y.key) {
+                (None, None) => true,
+                (Some(p), Some(q)) => p.scalar.text == q.scalar.text && p.op == q.op,
+                _ => false,
+            };
+            keys && values_equal(&x.value, &y.value)
+        })
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Scalar(x), Value::Scalar(y)) => x.text == y.text,
+        (Value::Block(x), Value::Block(y)) => entries_equal(&x.entries, &y.entries),
+        (
+            Value::Tagged {
+                tag: t1, block: b1, ..
+            },
+            Value::Tagged {
+                tag: t2, block: b2, ..
+            },
+        ) => t1.eq_ignore_ascii_case(t2) && entries_equal(&b1.entries, &b2.entries),
+        _ => false,
+    }
+}
+
+/// Ordering for `<` `<=` `>` `>=`.  `None` when the values cannot be
+/// compared meaningfully (a number and a word, a date and a number): the
+/// comparison is then false, so `select(.cost > 10)` skips `cost = @CONST`.
+pub fn compare(a: &Val, b: &Val) -> Option<Ordering> {
+    if let (Some(x), Some(y)) = (a.as_num(), b.as_num()) {
+        return x.partial_cmp(&y);
+    }
+    match (a.atom(), b.atom()) {
+        (Atom::Str(x), Atom::Str(y)) => match (parse_date(x), parse_date(y)) {
+            (Some(p), Some(q)) => Some(p.cmp(&q)),
+            (None, None) => Some(x.cmp(y)),
+            _ => None,
+        },
+        (Atom::Num(_), Atom::Str(_)) | (Atom::Str(_), Atom::Num(_)) => None,
+        _ => Some(total_order(a, b)),
+    }
+}
+
+fn rank(v: &Val) -> u8 {
+    match v.atom() {
+        Atom::Null => 0,
+        Atom::Bool(false) => 1,
+        Atom::Bool(true) => 2,
+        Atom::Num(_) => 3,
+        Atom::Str(s) if parse_num(s).is_some() => 3,
+        Atom::Str(_) => 4,
+        Atom::Arr(_) => 5,
+        Atom::Block(_) => 6,
+    }
+}
+
+/// A total order for `sort`, `unique`, `min` and `max`: null < false < true
+/// < numbers < strings < arrays < blocks, with numbers and dates compared by
+/// value.
+pub fn total_order(a: &Val, b: &Val) -> Ordering {
+    let (ra, rb) = (rank(a), rank(b));
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a.atom(), b.atom()) {
+        (Atom::Arr(x), Atom::Arr(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                let o = total_order(p, q);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            x.len().cmp(&y.len())
+        }
+        (Atom::Block(x), Atom::Block(y)) => {
+            (x.doc.path.as_deref(), &x.path[..]).cmp(&(y.doc.path.as_deref(), &y.path[..]))
+        }
+        _ => compare(a, b).unwrap_or(Ordering::Equal),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers() {
+        assert_eq!(parse_num("-.15"), Some(-0.15));
+        assert_eq!(parse_num("1.000"), Some(1.0));
+        assert_eq!(parse_num("1e5"), None);
+        assert_eq!(parse_num("inf"), None);
+        assert_eq!(parse_num("."), None);
+        assert_eq!(parse_num("1936.1.1"), None);
+        assert_eq!(fmt_num(20.0), "20");
+        assert_eq!(fmt_num(0.5), "0.5");
+    }
+
+    #[test]
+    fn comparisons() {
+        let s = |x: &str| Val::str(x);
+        assert!(equal(&s("1.000"), &Val::Num(1.0)));
+        assert!(equal(&s("yes"), &Val::Bool(true)));
+        assert!(!equal(&s("GER"), &s("ger")));
+        assert_eq!(
+            compare(&s("1939.1.1"), &s("1936.12.31")),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(compare(&s("@COST"), &Val::Num(10.0)), None);
+        assert_eq!(compare(&s("9"), &s("10")), Some(Ordering::Less));
+    }
+}

@@ -1,0 +1,786 @@
+//! Evaluator: runs a parsed query on a value and collects the outputs.
+
+use super::parser::{Ast, BinOp, InterpPart};
+use super::value::{Atom, Node, Val, compare, equal, fmt_num, total_order};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// A runtime error.  `error(v)` raises any value; `try ... catch` gets it.
+#[derive(Debug, Clone)]
+pub struct RunError(pub Val);
+
+impl RunError {
+    fn msg(s: impl Into<String>) -> RunError {
+        RunError(Val::str(s.into()))
+    }
+
+    pub fn message(&self) -> String {
+        match &self.0 {
+            Val::Str(s) => s.to_string(),
+            v => format!("{} (not a string)", to_text(v)),
+        }
+    }
+}
+
+type R<T> = Result<T, RunError>;
+type Outs = R<Vec<Val>>;
+
+/// Variables: a persistent linked list, so closures can share it.
+#[derive(Clone, Default)]
+pub struct Env(Option<Rc<(String, Val, Env)>>);
+
+impl Env {
+    pub fn bind(&self, name: &str, v: Val) -> Env {
+        Env(Some(Rc::new((name.to_string(), v, self.clone()))))
+    }
+
+    fn get(&self, name: &str) -> Option<&Val> {
+        let mut cur = self;
+        while let Some(rc) = &cur.0 {
+            if rc.0 == name {
+                return Some(&rc.1);
+            }
+            cur = &rc.2;
+        }
+        None
+    }
+}
+
+pub fn run(ast: &Ast, input: &Val, env: &Env) -> Outs {
+    eval(ast, input, env)
+}
+
+fn err<T>(s: impl Into<String>) -> R<T> {
+    Err(RunError::msg(s))
+}
+
+/// Short description of a value for error messages.
+fn desc(v: &Val) -> String {
+    let t = v.type_name();
+    match v.atom() {
+        Atom::Str(s) => {
+            let s: String = s.chars().take(30).collect();
+            format!("{t} \"{s}\"")
+        }
+        Atom::Num(n) => format!("{t} {}", fmt_num(n)),
+        _ => t.to_string(),
+    }
+}
+
+/// Text of a value for string interpolation, `tostring` and `-r`.
+pub fn to_text(v: &Val) -> String {
+    match v.atom() {
+        Atom::Null => "null".into(),
+        Atom::Bool(b) => b.to_string(),
+        Atom::Num(n) => fmt_num(n),
+        Atom::Str(s) => s.to_string(),
+        Atom::Arr(_) | Atom::Block(_) => super::output::to_pdx(v),
+    }
+}
+
+fn eval(ast: &Ast, input: &Val, env: &Env) -> Outs {
+    match ast {
+        Ast::Identity => Ok(vec![input.clone()]),
+        Ast::Recurse => {
+            let mut out = Vec::new();
+            recurse(input, &mut out);
+            Ok(out)
+        }
+        Ast::Field(name, nth) => {
+            let found = field(input, name)?;
+            match nth {
+                None => Ok(found),
+                Some(idx) => {
+                    let mut out = Vec::new();
+                    for i in eval(idx, input, env)? {
+                        if let Some(v) = pick(&found, &i)? {
+                            out.push(v);
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+        }
+        Ast::Index(idx) => {
+            let mut out = Vec::new();
+            for i in eval(idx, input, env)? {
+                match i.atom() {
+                    Atom::Str(s) => out.extend(field(input, s)?),
+                    _ => {
+                        let items = iterate(input)?;
+                        if let Some(v) = pick(&items, &i)? {
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Ast::Iterate => iterate(input),
+        Ast::Pipe(a, b) => {
+            let mut out = Vec::new();
+            for v in eval(a, input, env)? {
+                out.extend(eval(b, &v, env)?);
+            }
+            Ok(out)
+        }
+        Ast::Comma(a, b) => {
+            let mut out = eval(a, input, env)?;
+            out.extend(eval(b, input, env)?);
+            Ok(out)
+        }
+        Ast::Neg(a) => eval(a, input, env)?
+            .iter()
+            .map(|v| match v.as_num() {
+                Some(n) => Ok(Val::Num(-n)),
+                None => err(format!("cannot negate {}", desc(v))),
+            })
+            .collect(),
+        Ast::Bin(op, a, b) => {
+            let rhs = eval(b, input, env)?;
+            let mut out = Vec::new();
+            for l in eval(a, input, env)? {
+                for r in &rhs {
+                    out.push(binop(*op, &l, r)?);
+                }
+            }
+            Ok(out)
+        }
+        Ast::And(a, b) | Ast::Or(a, b) => {
+            let is_and = matches!(ast, Ast::And(..));
+            let mut out = Vec::new();
+            for l in eval(a, input, env)? {
+                if l.truthy() != is_and {
+                    out.push(Val::Bool(!is_and));
+                    continue;
+                }
+                for r in eval(b, input, env)? {
+                    out.push(Val::Bool(r.truthy()));
+                }
+            }
+            Ok(out)
+        }
+        Ast::Alt(a, b) => {
+            let good: Vec<Val> = match eval(a, input, env) {
+                Ok(v) => v.into_iter().filter(Val::truthy).collect(),
+                Err(_) => Vec::new(),
+            };
+            if good.is_empty() {
+                eval(b, input, env)
+            } else {
+                Ok(good)
+            }
+        }
+        Ast::Try(body, catch) => match eval(body, input, env) {
+            Ok(v) => Ok(v),
+            Err(e) => match catch {
+                Some(c) => eval(c, &e.0, env),
+                None => Ok(Vec::new()),
+            },
+        },
+        Ast::Num(n) => Ok(vec![Val::Num(*n)]),
+        Ast::Str(s) => Ok(vec![Val::str(s.as_str())]),
+        Ast::Interp(parts) => {
+            let mut acc = vec![String::new()];
+            for p in parts {
+                match p {
+                    InterpPart::Lit(s) => acc.iter_mut().for_each(|a| a.push_str(s)),
+                    InterpPart::Expr(e) => {
+                        let vals = eval(e, input, env)?;
+                        let mut next = Vec::new();
+                        for a in &acc {
+                            for v in &vals {
+                                next.push(format!("{a}{}", to_text(v)));
+                            }
+                        }
+                        acc = next;
+                    }
+                }
+            }
+            Ok(acc.into_iter().map(Val::str).collect())
+        }
+        Ast::Array(None) => Ok(vec![Val::Arr(Rc::new(Vec::new()))]),
+        Ast::Array(Some(e)) => Ok(vec![Val::Arr(Rc::new(eval(e, input, env)?))]),
+        Ast::Var(name) => match env.get(name) {
+            Some(v) => Ok(vec![v.clone()]),
+            None => err(format!("${name} is not defined")),
+        },
+        Ast::As(src, name, body) => {
+            let mut out = Vec::new();
+            for v in eval(src, input, env)? {
+                out.extend(eval(body, input, &env.bind(name, v))?);
+            }
+            Ok(out)
+        }
+        Ast::Reduce(src, name, init, update) => {
+            let mut out = Vec::new();
+            for start in eval(init, input, env)? {
+                let mut acc = Some(start);
+                for v in eval(src, input, env)? {
+                    let Some(cur) = acc else { break };
+                    acc = eval(update, &cur, &env.bind(name, v))?.pop();
+                }
+                out.extend(acc);
+            }
+            Ok(out)
+        }
+        Ast::If(branches, otherwise) => eval_if(branches, otherwise.as_deref(), input, env),
+        Ast::Call(name, args) => call(name, args, input, env),
+    }
+}
+
+fn eval_if(branches: &[(Ast, Ast)], otherwise: Option<&Ast>, input: &Val, env: &Env) -> Outs {
+    let Some(((cond, then), rest)) = branches.split_first() else {
+        return match otherwise {
+            Some(e) => eval(e, input, env),
+            None => Ok(vec![input.clone()]),
+        };
+    };
+    let mut out = Vec::new();
+    for c in eval(cond, input, env)? {
+        if c.truthy() {
+            out.extend(eval(then, input, env)?);
+        } else {
+            out.extend(eval_if(rest, otherwise, input, env)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The input and everything below it, in document order.
+fn recurse(v: &Val, out: &mut Vec<Val>) {
+    out.push(v.clone());
+    match v {
+        Val::Arr(a) => a.iter().for_each(|x| recurse(x, out)),
+        Val::Node(n) => {
+            if let Some(children) = n.children() {
+                for i in 0..children.len() {
+                    recurse(&Val::Node(n.child(i)), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `.name`: all the entries of the block with that key, in order.  Empty for
+/// a scalar entry; an error for strings, numbers and arrays.
+fn field(input: &Val, name: &str) -> Outs {
+    match input {
+        Val::Null => Ok(Vec::new()),
+        Val::Node(n) => match n.children() {
+            Some(children) => Ok(children
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key.as_ref().is_some_and(|k| k.scalar.text == name))
+                .map(|(i, _)| Val::Node(n.child(i)))
+                .collect()),
+            // A scalar entry has no children, like a block without the key:
+            // `..focus | .id` skips `prerequisite = { focus = X }`.
+            None => Ok(Vec::new()),
+        },
+        _ => err(format!("cannot get .{name} of {}", desc(input))),
+    }
+}
+
+/// `.[]`: the entries of a block or the elements of an array.
+fn iterate(input: &Val) -> Outs {
+    match input {
+        Val::Arr(a) => Ok(a.as_ref().clone()),
+        Val::Node(n) => match n.children() {
+            Some(children) => Ok((0..children.len()).map(|i| Val::Node(n.child(i))).collect()),
+            None => err(format!("cannot iterate over {}", desc(input))),
+        },
+        _ => err(format!("cannot iterate over {}", desc(input))),
+    }
+}
+
+/// The `idx`-th item, counting from the end when negative.
+fn pick(items: &[Val], idx: &Val) -> R<Option<Val>> {
+    let Some(i) = idx.as_num() else {
+        return err(format!("cannot use {} as an index", desc(idx)));
+    };
+    let i = i.floor() as i64;
+    let i = if i < 0 { items.len() as i64 + i } else { i };
+    Ok(usize::try_from(i).ok().and_then(|i| items.get(i)).cloned())
+}
+
+fn binop(op: BinOp, l: &Val, r: &Val) -> R<Val> {
+    let cmp = |want: fn(Ordering) -> bool| Val::Bool(compare(l, r).is_some_and(want));
+    Ok(match op {
+        BinOp::Eq => Val::Bool(equal(l, r)),
+        BinOp::Ne => Val::Bool(!equal(l, r)),
+        BinOp::Lt => cmp(|o| o == Ordering::Less),
+        BinOp::Le => cmp(|o| o != Ordering::Greater),
+        BinOp::Gt => cmp(|o| o == Ordering::Greater),
+        BinOp::Ge => cmp(|o| o != Ordering::Less),
+        BinOp::Add => match (l.atom(), r.atom()) {
+            (Atom::Null, _) => r.clone(),
+            (_, Atom::Null) => l.clone(),
+            (Atom::Arr(a), Atom::Arr(b)) => Val::Arr(Rc::new(a.iter().chain(b).cloned().collect())),
+            _ => match (l.as_num(), r.as_num()) {
+                (Some(a), Some(b)) => Val::Num(a + b),
+                _ => match (l.atom(), r.atom()) {
+                    (Atom::Str(a), Atom::Str(b)) => Val::str(format!("{a}{b}")),
+                    _ => return err(format!("cannot add {} and {}", desc(l), desc(r))),
+                },
+            },
+        },
+        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            if op == BinOp::Sub
+                && let (Atom::Arr(a), Atom::Arr(b)) = (l.atom(), r.atom())
+            {
+                return Ok(Val::Arr(Rc::new(
+                    a.iter()
+                        .filter(|x| !b.iter().any(|y| equal(x, y)))
+                        .cloned()
+                        .collect(),
+                )));
+            }
+            let (Some(a), Some(b)) = (l.as_num(), r.as_num()) else {
+                let name = match op {
+                    BinOp::Sub => "subtract",
+                    BinOp::Mul => "multiply",
+                    BinOp::Div => "divide",
+                    _ => "take the remainder of",
+                };
+                return err(format!("cannot {name} {} and {}", desc(l), desc(r)));
+            };
+            match op {
+                BinOp::Sub => Val::Num(a - b),
+                BinOp::Mul => Val::Num(a * b),
+                BinOp::Div if b == 0.0 => return err("division by zero"),
+                BinOp::Div => Val::Num(a / b),
+                _ => {
+                    let (a, b) = (a.trunc() as i64, b.trunc() as i64);
+                    if b == 0 {
+                        return err("remainder by zero");
+                    }
+                    Val::Num((a % b) as f64)
+                }
+            }
+        }
+    })
+}
+
+/// Evaluates every argument and calls `f` for each combination.
+fn cartesian(args: &[Ast], input: &Val, env: &Env, f: &mut dyn FnMut(&[Val]) -> R<Val>) -> Outs {
+    let mut combos: Vec<Vec<Val>> = vec![Vec::new()];
+    for a in args {
+        let vals = eval(a, input, env)?;
+        let mut next = Vec::new();
+        for c in &combos {
+            for v in &vals {
+                let mut c = c.clone();
+                c.push(v.clone());
+                next.push(c);
+            }
+        }
+        combos = next;
+    }
+    combos.iter().map(|c| f(c)).collect()
+}
+
+fn want_str<'a>(v: &'a Val, what: &str) -> R<&'a str> {
+    match v.atom() {
+        Atom::Str(s) => Ok(s),
+        _ => err(format!("{what}: expected a string, got {}", desc(v))),
+    }
+}
+
+fn want_arr(v: &Val, what: &str) -> R<Vec<Val>> {
+    match v {
+        Val::Arr(a) => Ok(a.as_ref().clone()),
+        Val::Node(n) if n.children().is_some() => iterate(v),
+        _ => err(format!(
+            "{what}: expected an array or a block, got {}",
+            desc(v)
+        )),
+    }
+}
+
+fn arr(v: Vec<Val>) -> Val {
+    Val::Arr(Rc::new(v))
+}
+
+fn one(v: Val) -> Outs {
+    Ok(vec![v])
+}
+
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<HashMap<String, regex::Regex>> = Default::default();
+}
+
+fn regex_test(s: &str, re: &str, flags: &str) -> R<bool> {
+    let mut prefix = String::new();
+    for f in flags.chars() {
+        match f {
+            'i' | 'x' | 's' => prefix.push(f),
+            'g' | 'n' => {}
+            _ => return err(format!("test: unknown regex flag '{f}'")),
+        }
+    }
+    let pattern = if prefix.is_empty() {
+        re.to_string()
+    } else {
+        format!("(?{prefix}){re}")
+    };
+    REGEX_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.contains_key(&pattern) {
+            let r = regex::Regex::new(&pattern)
+                .map_err(|e| RunError::msg(format!("test: invalid regex: {e}")))?;
+            c.insert(pattern.clone(), r);
+        }
+        Ok(c[&pattern].is_match(s))
+    })
+}
+
+fn sort_vals(mut v: Vec<(Val, Val)>) -> Vec<(Val, Val)> {
+    v.sort_by(|a, b| total_order(&a.0, &b.0));
+    v
+}
+
+/// Pairs each element with the (array of) outputs of `f` for it.
+fn keyed(items: Vec<Val>, f: &Ast, env: &Env) -> R<Vec<(Val, Val)>> {
+    items
+        .into_iter()
+        .map(|x| Ok((arr(eval(f, &x, env)?), x)))
+        .collect()
+}
+
+fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
+    let arity = args.len();
+    let a0 = || &args[0];
+    match (name, arity) {
+        ("empty", 0) => Ok(Vec::new()),
+        ("null", 0) => one(Val::Null),
+        ("true", 0) => one(Val::Bool(true)),
+        ("false", 0) => one(Val::Bool(false)),
+        ("yes", 0) | ("no", 0) => one(Val::str(name)),
+        ("not", 0) => one(Val::Bool(!input.truthy())),
+        ("error", 0) => Err(RunError(input.clone())),
+        ("error", 1) => match eval(a0(), input, env)?.into_iter().next() {
+            Some(v) => Err(RunError(v)),
+            None => Ok(Vec::new()),
+        },
+        ("select", 1) => {
+            for v in eval(a0(), input, env)? {
+                if v.truthy() {
+                    return one(input.clone());
+                }
+            }
+            Ok(Vec::new())
+        }
+        ("recurse", 0) => eval(&Ast::Recurse, input, env),
+        ("values", 0) => Ok(if matches!(input, Val::Null) {
+            Vec::new()
+        } else {
+            vec![input.clone()]
+        }),
+        ("type", 0) => one(Val::str(input.type_name())),
+        ("length", 0) => one(match input.atom() {
+            Atom::Null => Val::Num(0.0),
+            Atom::Bool(_) => return err("boolean has no length"),
+            Atom::Num(n) => Val::Num(n.abs()),
+            Atom::Str(s) => Val::Num(s.chars().count() as f64),
+            Atom::Arr(a) => Val::Num(a.len() as f64),
+            Atom::Block(n) => Val::Num(n.children().map_or(0, <[_]>::len) as f64),
+        }),
+        ("first", 0) => Ok(want_arr(input, "first")?.into_iter().take(1).collect()),
+        ("last", 0) => Ok(want_arr(input, "last")?
+            .into_iter()
+            .last()
+            .into_iter()
+            .collect()),
+        ("first", 1) => Ok(eval(a0(), input, env)?.into_iter().take(1).collect()),
+        ("last", 1) => Ok(eval(a0(), input, env)?
+            .into_iter()
+            .last()
+            .into_iter()
+            .collect()),
+        ("count", 1) => one(Val::Num(eval(a0(), input, env)?.len() as f64)),
+        ("isempty", 1) => one(Val::Bool(eval(a0(), input, env)?.is_empty())),
+        ("limit", 2) | ("nth", 2) => {
+            let items = eval(&args[1], input, env)?;
+            let mut out = Vec::new();
+            for n in eval(a0(), input, env)? {
+                let Some(n) = n.as_num() else {
+                    return err(format!("{name}: expected a number"));
+                };
+                let n = n.max(0.0) as usize;
+                if name == "limit" {
+                    out.extend(items.iter().take(n).cloned());
+                } else {
+                    out.extend(items.get(n).cloned());
+                }
+            }
+            Ok(out)
+        }
+        ("range", 1) | ("range", 2) => {
+            let mut out = Vec::new();
+            cartesian(args, input, env, &mut |v| {
+                let nums: Option<Vec<f64>> = v.iter().map(Val::as_num).collect();
+                let Some(nums) = nums else {
+                    return err("range: expected numbers");
+                };
+                let (from, to) = if nums.len() == 1 {
+                    (0.0, nums[0])
+                } else {
+                    (nums[0], nums[1])
+                };
+                let mut i = from;
+                while i < to {
+                    out.push(Val::Num(i));
+                    i += 1.0;
+                }
+                Ok(Val::Null)
+            })?;
+            Ok(out)
+        }
+        ("map", 1) => {
+            let mut out = Vec::new();
+            for x in want_arr(input, "map")? {
+                out.extend(eval(a0(), &x, env)?);
+            }
+            one(arr(out))
+        }
+        ("any", 0) | ("all", 0) => {
+            let items = want_arr(input, name)?;
+            one(Val::Bool(if name == "any" {
+                items.iter().any(Val::truthy)
+            } else {
+                items.iter().all(Val::truthy)
+            }))
+        }
+        ("any", 1) | ("all", 1) => {
+            let mut res = name == "all";
+            for x in want_arr(input, name)? {
+                let t = eval(a0(), &x, env)?.iter().any(Val::truthy);
+                if t != res {
+                    res = t;
+                    break;
+                }
+            }
+            one(Val::Bool(res))
+        }
+        ("add", 0) => {
+            let mut acc = Val::Null;
+            for x in want_arr(input, "add")? {
+                acc = binop(BinOp::Add, &acc, &x)?;
+            }
+            one(acc)
+        }
+        ("sort", 0) => {
+            let mut items = want_arr(input, "sort")?;
+            items.sort_by(total_order);
+            one(arr(items))
+        }
+        ("unique", 0) => {
+            let mut items = want_arr(input, "unique")?;
+            items.sort_by(total_order);
+            items.dedup_by(|a, b| equal(a, b));
+            one(arr(items))
+        }
+        ("min", 0) | ("max", 0) => {
+            let items = want_arr(input, name)?;
+            let best = if name == "min" {
+                items.into_iter().min_by(total_order)
+            } else {
+                items.into_iter().max_by(total_order)
+            };
+            one(best.unwrap_or(Val::Null))
+        }
+        ("sort_by", 1) | ("unique_by", 1) | ("group_by", 1) | ("min_by", 1) | ("max_by", 1) => {
+            let items = sort_vals(keyed(want_arr(input, name)?, a0(), env)?);
+            one(match name {
+                "sort_by" => arr(items.into_iter().map(|(_, v)| v).collect()),
+                "min_by" => items.into_iter().next().map_or(Val::Null, |(_, v)| v),
+                "max_by" => items.into_iter().last().map_or(Val::Null, |(_, v)| v),
+                _ => {
+                    let mut groups: Vec<(Val, Vec<Val>)> = Vec::new();
+                    for (k, v) in items {
+                        match groups.last_mut() {
+                            Some((gk, g)) if equal(gk, &k) => g.push(v),
+                            _ => groups.push((k, vec![v])),
+                        }
+                    }
+                    if name == "unique_by" {
+                        arr(groups
+                            .into_iter()
+                            .map(|(_, mut g)| g.swap_remove(0))
+                            .collect())
+                    } else {
+                        arr(groups.into_iter().map(|(_, g)| arr(g)).collect())
+                    }
+                }
+            })
+        }
+        ("tostring", 0) => one(match input {
+            Val::Str(_) => input.clone(),
+            _ => Val::str(to_text(input)),
+        }),
+        ("tonumber", 0) => match input.as_num() {
+            Some(n) => one(Val::Num(n)),
+            None => err(format!("cannot convert {} to a number", desc(input))),
+        },
+        ("ascii_downcase", 0) | ("ascii_upcase", 0) => {
+            let s = want_str(input, name)?;
+            one(Val::str(if name == "ascii_downcase" {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_ascii_uppercase()
+            }))
+        }
+        ("floor", 0) | ("ceil", 0) | ("round", 0) | ("abs", 0) => {
+            let Some(n) = input.as_num() else {
+                return err(format!("{name}: expected a number, got {}", desc(input)));
+            };
+            one(Val::Num(match name {
+                "floor" => n.floor(),
+                "ceil" => n.ceil(),
+                "round" => n.round(),
+                _ => n.abs(),
+            }))
+        }
+        ("startswith", 1)
+        | ("endswith", 1)
+        | ("ltrimstr", 1)
+        | ("rtrimstr", 1)
+        | ("contains", 1)
+        | ("split", 1)
+        | ("join", 1)
+        | ("test", 1)
+        | ("test", 2)
+        | ("has", 1) => cartesian(args, input, env, &mut |v| str_fn(name, input, v)),
+        ("keys", 0) => match input {
+            Val::Node(n) if n.children().is_some() => one(arr(n
+                .children()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e.key.as_ref().map(|k| Val::str(k.scalar.text.as_str())))
+                .collect())),
+            _ => err(format!("keys: expected a block, got {}", desc(input))),
+        },
+        ("key", 0)
+        | ("op", 0)
+        | ("value", 0)
+        | ("quoted", 0)
+        | ("tag", 0)
+        | ("line", 0)
+        | ("file", 0)
+        | ("input_filename", 0)
+        | ("parent", 0)
+        | ("isblock", 0)
+        | ("isscalar", 0) => node_fn(name, input),
+        _ => {
+            if let Some(v) = env.get(name).filter(|_| arity == 0) {
+                return one(v.clone());
+            }
+            err(format!("{name}/{arity} is not defined"))
+        }
+    }
+}
+
+fn str_fn(name: &str, input: &Val, args: &[Val]) -> R<Val> {
+    let a = &args[0];
+    Ok(match name {
+        "has" => {
+            let k = want_str(a, "has")?;
+            match input {
+                Val::Node(n) if n.children().is_some() => Val::Bool(
+                    n.children()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.key.as_ref().is_some_and(|x| x.scalar.text == k)),
+                ),
+                _ => return err(format!("has: expected a block, got {}", desc(input))),
+            }
+        }
+        "join" => {
+            let sep = want_str(a, "join")?;
+            let parts: Vec<String> = want_arr(input, "join")?
+                .iter()
+                .map(|v| match v.atom() {
+                    Atom::Null => String::new(),
+                    _ => to_text(v),
+                })
+                .collect();
+            Val::str(parts.join(sep))
+        }
+        "contains" => match (input.atom(), a.atom()) {
+            (Atom::Str(s), Atom::Str(t)) => Val::Bool(s.contains(t)),
+            (Atom::Arr(xs), Atom::Arr(ys)) => {
+                Val::Bool(ys.iter().all(|y| xs.iter().any(|x| equal(x, y))))
+            }
+            _ => Val::Bool(equal(input, a)),
+        },
+        _ => {
+            let s = want_str(input, name)?;
+            let t = want_str(a, name)?;
+            match name {
+                "startswith" => Val::Bool(s.starts_with(t)),
+                "endswith" => Val::Bool(s.ends_with(t)),
+                "ltrimstr" => Val::str(s.strip_prefix(t).unwrap_or(s)),
+                "rtrimstr" => Val::str(s.strip_suffix(t).unwrap_or(s)),
+                "split" => arr(s.split(t).map(Val::str).collect()),
+                "test" => {
+                    let flags = match args.get(1) {
+                        Some(f) => want_str(f, "test")?,
+                        None => "",
+                    };
+                    Val::Bool(regex_test(s, t, flags)?)
+                }
+                _ => unreachable!(),
+            }
+        }
+    })
+}
+
+fn node_fn(name: &str, input: &Val) -> Outs {
+    let node: Option<&Node> = match input {
+        Val::Node(n) => Some(n),
+        _ => None,
+    };
+    let entry = node.filter(|n| !n.as_value).and_then(Node::entry);
+    one(match name {
+        "key" => entry
+            .and_then(|e| e.key.as_ref())
+            .map_or(Val::Null, |k| Val::str(k.scalar.text.as_str())),
+        "op" => entry
+            .and_then(|e| e.key.as_ref())
+            .map_or(Val::Null, |k| Val::str(k.op.as_str())),
+        "value" => match node {
+            Some(n) if !n.is_root() => match n.scalar() {
+                Some(s) => Val::str(s.text.as_str()),
+                None => Val::Node(Node {
+                    as_value: true,
+                    ..n.clone()
+                }),
+            },
+            _ => input.clone(),
+        },
+        "quoted" => Val::Bool(node.and_then(Node::scalar).is_some_and(|s| s.quoted)),
+        "tag" => match node.and_then(Node::entry).map(|e| &e.value) {
+            Some(crate::cst::Value::Tagged { tag, .. }) => Val::str(tag.as_str()),
+            _ => Val::Null,
+        },
+        "line" => node
+            .and_then(Node::line)
+            .map_or(Val::Null, |l| Val::Num(l as f64)),
+        "file" | "input_filename" => node
+            .and_then(|n| n.doc.path.as_deref())
+            .map_or(Val::Null, Val::str),
+        "parent" => match node.and_then(Node::parent) {
+            Some(p) => Val::Node(p),
+            None => return Ok(Vec::new()),
+        },
+        "isblock" => Val::Bool(matches!(input.atom(), Atom::Block(_))),
+        "isscalar" => Val::Bool(
+            node.is_some_and(|n| n.scalar().is_some())
+                || matches!(input, Val::Str(_) | Val::Num(_)),
+        ),
+        _ => unreachable!(),
+    })
+}

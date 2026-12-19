@@ -1,16 +1,24 @@
 use clap::Parser;
 use pdxq::json::{ToJsonOptions, from_json, to_json};
+use pdxq::query::{Env, Query, Val, output};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// jq-like tool for Clausewitz / PDX script files (Hearts of Iron IV etc.).
 ///
-/// Convert script files to JSON, process them with jq, and convert them
-/// back. Comments and layout are kept, so unchanged parts of a file are
-/// written back byte for byte.
+/// Query script files directly with a jq-like language. Duplicate keys,
+/// operators such as `date > 1939.1.1` and the order of entries are kept.
 ///
-///   pdxq --to-json common/national_focus/germany.txt | jq ...
+///   pdxq -r '.focus_tree.focus.id' common/national_focus/
+///
+///   pdxq --with-location '..date | select(op == ">")' events/
+///
+///   pdxq -r '..focus | select(.cost >= 10) | .id' common/national_focus/
+///
+/// Or convert files to JSON, process them with jq, and convert them back.
+/// Comments and layout are kept, so unchanged parts of a file are written
+/// back byte for byte.
 ///
 ///   pdxq --to-json f.txt | jq '...' | pdxq --from-json > f2.txt
 ///
@@ -26,11 +34,39 @@ struct Cli {
     #[arg(long)]
     from_json: bool,
 
+    /// The query (not with --to-json or --from-json). See the README for
+    /// the language.
+    filter: Option<String>,
+
     /// Input files or directories ("-" or nothing for stdin).
     /// Directories are searched for .txt, .gui, .gfx, .mod and .asset files.
     files: Vec<PathBuf>,
 
-    /// --to-json: print each JSON document on one line.
+    /// Query: print strings and scalar values as raw text, without key and quotes.
+    #[arg(short, long)]
+    raw_output: bool,
+
+    /// Query: print results as JSON (in the --to-json format).
+    #[arg(short, long, conflicts_with = "raw_output")]
+    json: bool,
+
+    /// Query: exit with 1 if the last result is false or null, or there is none.
+    #[arg(short, long)]
+    exit_status: bool,
+
+    /// Query: use null as the only input instead of reading files.
+    #[arg(short, long)]
+    null_input: bool,
+
+    /// Query: run the query once on an array of all the input files.
+    #[arg(short, long)]
+    slurp: bool,
+
+    /// Query: set $NAME to the string VALUE.
+    #[arg(long, num_args = 2, value_names = ["NAME", "VALUE"], action = clap::ArgAction::Append)]
+    arg: Vec<String>,
+
+    /// --to-json, --json: print each JSON document on one line.
     #[arg(short, long)]
     compact: bool,
 
@@ -40,6 +76,8 @@ struct Cli {
     no_trivia: bool,
 
     /// --to-json: add the line number of every entry ("line").
+    /// Query: print "file:line: " before each result (or add "line" and
+    /// "path" with --json).
     #[arg(long)]
     with_location: bool,
 
@@ -52,23 +90,37 @@ struct Cli {
     quiet: bool,
 }
 
+/// Exit codes, as in jq.
+const EXIT_FALSY: u8 = 1;
+const EXIT_USAGE: u8 = 2;
+const EXIT_COMPILE: u8 = 3;
+const EXIT_RUNTIME: u8 = 5;
+
 const EXTENSIONS: &[&str] = &["txt", "gui", "gfx", "mod", "asset"];
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let result = if cli.to_json {
-        run_to_json(&cli)
-    } else if cli.from_json {
-        run_from_json(&cli)
+    let mut cli = Cli::parse();
+    let result = if cli.to_json || cli.from_json {
+        if let Some(f) = cli.filter.take() {
+            cli.files.insert(0, PathBuf::from(f));
+        }
+        if cli.to_json {
+            run_to_json(&cli)
+        } else {
+            run_from_json(&cli)
+        }
+        .map(|ok| {
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        })
     } else {
-        eprintln!(
-            "pdxq: the query language is not implemented yet; use --to-json or --from-json (see --help)"
-        );
-        return ExitCode::from(2);
+        run_query(&cli)
     };
     match result {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(code) => code,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("pdxq: {e}");
@@ -242,4 +294,123 @@ fn collect_json_inputs(files: &[PathBuf]) -> Vec<Option<PathBuf>> {
         .iter()
         .map(|f| (f.as_os_str() != "-").then(|| f.clone()))
         .collect()
+}
+
+fn run_query(cli: &Cli) -> io::Result<ExitCode> {
+    let Some(src) = cli.filter.as_deref() else {
+        eprintln!("pdxq: no query given; try 'pdxq .' or see --help");
+        return Ok(ExitCode::from(EXIT_USAGE));
+    };
+    let query = match Query::parse(src) {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!("pdxq: syntax error: {}", e.render(src));
+            return Ok(ExitCode::from(EXIT_COMPILE));
+        }
+    };
+    let mut env = Env::default();
+    for pair in cli.arg.chunks(2) {
+        env = env.bind(&pair[0], Val::str(pair[1].as_str()));
+    }
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut code = 0u8;
+    let mut runtime_error = false;
+    let mut last: Option<bool> = None;
+    let mut run = |input: &Val, out: &mut io::BufWriter<io::StdoutLock>| -> io::Result<()> {
+        match query.run(input, &env) {
+            Ok(results) => {
+                for v in &results {
+                    print_result(cli, v, out)?;
+                }
+                if let Some(v) = results.last() {
+                    last = Some(v.truthy());
+                }
+            }
+            Err(e) => {
+                let file = match input {
+                    Val::Node(n) => n.doc.path.as_deref().unwrap_or("<stdin>"),
+                    _ => "<input>",
+                };
+                eprintln!("pdxq: error ({file}): {}", e.message());
+                runtime_error = true;
+            }
+        }
+        Ok(())
+    };
+
+    if cli.null_input {
+        run(&Val::Null, &mut out)?;
+    } else {
+        let mut inputs = Vec::new();
+        for path in collect_inputs(&cli.files)? {
+            let name = path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<stdin>".into());
+            let parsed = match read_input(path.as_deref()) {
+                Ok(b) => pdxq::parse_bytes(&b).map_err(|e| format!("{name}:{e}")),
+                Err(e) => Err(format!("{name}: {e}")),
+            };
+            let parsed = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("pdxq: {e}");
+                    code = code.max(EXIT_USAGE);
+                    continue;
+                }
+            };
+            if !cli.quiet {
+                for w in &parsed.warnings {
+                    eprintln!("pdxq: {name}:{w}");
+                }
+            }
+            let path_str = path.map(|p| p.to_string_lossy().into_owned());
+            let input = pdxq::query::input_of(parsed, path_str);
+            if cli.slurp {
+                inputs.push(input);
+            } else {
+                run(&input, &mut out)?;
+            }
+        }
+        if cli.slurp {
+            run(&Val::Arr(std::rc::Rc::new(inputs)), &mut out)?;
+        }
+    }
+    out.flush()?;
+    if runtime_error {
+        code = EXIT_RUNTIME;
+    }
+    if code == 0 && cli.exit_status && last != Some(true) {
+        code = EXIT_FALSY;
+    }
+    Ok(ExitCode::from(code))
+}
+
+fn print_result(cli: &Cli, v: &Val, out: &mut impl Write) -> io::Result<()> {
+    if cli.json {
+        let j = output::to_json_value(v, cli.with_location);
+        if cli.compact {
+            serde_json::to_writer(&mut *out, &j)?;
+        } else {
+            serde_json::to_writer_pretty(&mut *out, &j)?;
+        }
+        return out.write_all(b"\n");
+    }
+    if cli.with_location
+        && let Some(loc) = output::location(v)
+    {
+        out.write_all(loc.as_bytes())?;
+    }
+    let text = if cli.raw_output {
+        output::to_raw(v)
+    } else {
+        output::to_pdx(v)
+    };
+    out.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        out.write_all(b"\n")?;
+    }
+    Ok(())
 }

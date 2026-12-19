@@ -76,6 +76,24 @@ pub fn to_json(doc: &Document, opts: &ToJsonOptions) -> Json {
     Json::Object(m)
 }
 
+/// Converts one entry at nesting depth `depth` (0 for top-level entries).
+/// Use options without trivia: trivia depends on the surrounding layout.
+pub fn entry_to_json(doc: &Document, e: &Entry, depth: usize, opts: &ToJsonOptions) -> Json {
+    let layout = Layout::of(doc);
+    let conv = ToJson {
+        opts,
+        layout: &layout,
+    };
+    conv.entry(
+        e,
+        Ctx {
+            depth,
+            first_in_file: false,
+            inline: false,
+        },
+    )
+}
+
 struct ToJson<'a> {
     opts: &'a ToJsonOptions<'a>,
     layout: &'a Layout<'a>,

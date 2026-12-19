@@ -8,6 +8,7 @@
 pub mod cst;
 pub mod json;
 pub mod parser;
+pub mod query;
 pub mod writer;
 
 pub use parser::{ParseError, Parsed, Warning, parse_bytes, parse_str};
