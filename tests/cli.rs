@@ -183,3 +183,59 @@ fn query_from_file() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn windows_1252_is_decoded_and_restored() {
+    // Š “ ” in Windows-1252, plus all bytes 0x80-0xFF (including the five
+    // that Windows-1252 leaves undefined).
+    let mut input = b"name = \"Fran\x8aois \x93q\x94\"\nall = \"".to_vec();
+    input.extend((0x80..=0xFF).filter(|&b| b != b'"'));
+    input.extend_from_slice(b"\"\n");
+
+    let (out, err, ok) = pdxq(&["-r", ".name", "-"], &input);
+    assert!(ok, "{err}");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Fran\u{160}ois \u{201c}q\u{201d}\n"
+    );
+    assert!(err.contains("Windows-1252"), "{err}");
+
+    let (out, _, ok) = pdxq(&["-q", "-e", ".name == \"FranŠois “q”\"", "-"], &input);
+    assert!(ok);
+    assert_eq!(out, b"true\n");
+
+    let (json, err, ok) = pdxq(&["--to-json", "-c", "-"], &input);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(v["encoding"], "windows-1252");
+    let (back, err, ok) = pdxq(&["--from-json"], &json);
+    assert!(ok, "{err}");
+    assert_eq!(back, input);
+}
+
+#[test]
+fn windows_1252_unrepresentable_character_is_an_error() {
+    let json = br#"{"encoding": "windows-1252", "entries": [{"key": "a", "op": "=", "value": "x"}, {"key": "b", "op": "=", "value": "\u4e2d", "quoted": true}]}"#;
+    let (out, err, ok) = pdxq(&["--from-json"], json);
+    assert!(!ok);
+    assert!(out.is_empty());
+    assert!(err.contains("<stdin>:2:6:"), "{err}");
+    assert!(err.contains("U+4E2D"), "{err}");
+
+    // Switching the encoding to UTF-8 writes it.
+    let json = String::from_utf8(json.to_vec())
+        .unwrap()
+        .replace("windows-1252", "utf-8");
+    let (out, err, ok) = pdxq(&["--from-json"], json.as_bytes());
+    assert!(ok, "{err}");
+    assert_eq!(String::from_utf8(out).unwrap(), "a = x\nb = \"中\"\n");
+}
+
+#[test]
+fn legacy_latin1_json_writes_the_same_bytes() {
+    // JSON made by older versions mapped each byte to the same code point.
+    let json = br#"{"encoding": "latin1", "entries": [{"key": "a", "op": "=", "value": "\u008a\u00e9", "quoted": true}], "end": "\n"}"#;
+    let (out, err, ok) = pdxq(&["--from-json"], json);
+    assert!(ok, "{err}");
+    assert_eq!(out, b"a = \"\x8a\xe9\"\n");
+}

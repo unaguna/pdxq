@@ -266,7 +266,15 @@ fn run_from_json(cli: &Cli) -> io::Result<bool> {
                     continue;
                 }
             };
-            let bytes = pdxq::write_bytes(&doc);
+            let bytes = match pdxq::write_bytes(&doc) {
+                Ok(b) => b,
+                Err(e) => {
+                    let target = value.get("path").and_then(|p| p.as_str()).unwrap_or(&name);
+                    eprintln!("pdxq: {target}:{e}");
+                    ok = false;
+                    continue;
+                }
+            };
             if cli.write {
                 match value.get("path").and_then(|p| p.as_str()) {
                     Some(target) => {

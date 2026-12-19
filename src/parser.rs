@@ -56,16 +56,19 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Parsed, ParseError> {
     };
     let (text, encoding) = match std::str::from_utf8(rest) {
         Ok(s) => (s.to_string(), Encoding::Utf8),
-        Err(_) => (rest.iter().map(|&b| b as char).collect(), Encoding::Latin1),
+        Err(_) => {
+            let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(rest);
+            (text.into_owned(), Encoding::Windows1252)
+        }
     };
     let mut parsed = parse_str(&text)?;
     parsed.document.bom = bom;
     parsed.document.encoding = encoding;
-    if encoding == Encoding::Latin1 {
+    if encoding == Encoding::Windows1252 {
         parsed.warnings.insert(
             0,
             Warning {
-                message: "file is not valid UTF-8; decoded as Latin-1".into(),
+                message: "file is not valid UTF-8; decoded as Windows-1252".into(),
                 line: 1,
                 column: 1,
             },

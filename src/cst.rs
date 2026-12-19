@@ -29,9 +29,26 @@ pub struct Document {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
-    /// Not valid UTF-8: each byte was mapped to the code point of the same
-    /// value, so the bytes can be restored exactly.
+    /// Not valid UTF-8: decoded as Windows-1252 (as the WHATWG Encoding
+    /// Standard defines it, so the five bytes that Windows-1252 leaves
+    /// undefined map to the C1 control of the same value).  Every byte has a
+    /// character, so the bytes can be restored exactly.
+    Windows1252,
+    /// Each character is the byte of the same value.  Only read from JSON
+    /// made by older versions (`"encoding": "latin1"`); files are decoded as
+    /// [`Encoding::Windows1252`].
     Latin1,
+}
+
+impl Encoding {
+    /// The name used in the `encoding` field of the JSON form.
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "utf-8",
+            Encoding::Windows1252 => "windows-1252",
+            Encoding::Latin1 => "latin1",
+        }
+    }
 }
 
 /// One statement: `key op value`, or a bare `value` inside an array-like block.
