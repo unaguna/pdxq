@@ -183,3 +183,10 @@ fn query_from_file() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn unknown_function_fails_before_reading_files() {
+    let (out, err, c) = code(&["-r", "foo", SAMPLE, SAMPLE], b"");
+    assert_eq!((out.as_str(), c), ("", 3));
+    assert_eq!(err.matches("foo/0 is not defined").count(), 1, "{err}");
+}
