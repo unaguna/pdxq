@@ -22,6 +22,7 @@ cargo install --git https://github.com/unaguna/pdxq
 
 ```sh
 pdxq [オプション] '<クエリ>' [ファイルまたはディレクトリ...]
+pdxq [オプション] -f <クエリファイル> [ファイルまたはディレクトリ...]
 ```
 
 ```sh
@@ -105,9 +106,42 @@ jq では JSON の値が流れますが、pdxq では **エントリ**（`key op
 | `-n`, `--null-input` | ファイルを読まず、`null` を入力にする |
 | `-s`, `--slurp` | 全ファイルの配列を入力にして 1 回だけ実行する |
 | `--arg 名前 値` | `$名前` に文字列を設定する |
+| `-f ファイル`, `--from-file ファイル` | クエリをファイルから読む。このとき位置引数はすべて入力ファイルになる |
 | `-q`, `--quiet` | パーサーの警告を表示しない |
 
 終了コードは jq に合わせています：構文エラーは 3、実行時エラーは 5、ファイルを読めないときは 2。
+
+### クエリをファイルから読む（-f）
+
+```sh
+pdxq -r -f query.pdxq common/national_focus/
+```
+
+```
+# query.pdxq：複数行と # コメントが書ける
+..focus
+| select(.id == "GER_army_reform")
+| .cost
+```
+
+ファイルは UTF-8（BOM の有無は問いません）か、BOM 付きの UTF-16 で保存してください。
+
+### Windows でクエリを渡すとき
+
+PowerShell 5.1 は外部コマンドに渡す引数の中の `"` を消してしまい（PowerShell 7.3 で修正）、cmd.exe ではシングルクォートで囲めません。そのため `select(.id == "GER")` のような `"` を含むクエリは、そのままでは正しく渡りません。次のどちらかを使ってください。
+
+- **`-f` でクエリをファイルから読む**：シェルの引用規則の影響を受けません。PowerShell 5.1 の `>` や `Out-File` で作ったファイル（UTF-16）も読めます。`Set-Content` を使うときは `-Encoding UTF8` を付けてください。
+- **`--arg` で文字列を渡す**：クエリに `"` を書かずに済みます。
+
+```powershell
+# PowerShell（$ が展開されないようにシングルクォートで囲む）
+pdxq --arg id GER '..focus | select(.id == $id)' common/national_focus/
+```
+
+```bat
+rem cmd.exe
+pdxq --arg id GER "..focus | select(.id == $id)" common/national_focus/
+```
 
 ## JSON への変換
 

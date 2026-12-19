@@ -131,3 +131,55 @@ fn to_json_still_takes_the_first_argument_as_a_file() {
     assert_eq!(c, 0, "{err}");
     assert_eq!(out.lines().count(), 2);
 }
+
+#[test]
+fn query_from_file() {
+    let dir = std::env::temp_dir().join(format!("pdxq-from-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.txt");
+    std::fs::write(&input, "a = { id = GER } a = { id = ITA }").unwrap();
+    let query = "# comment\n.a\n| select(.id == \"ITA\") | .id\n";
+    let q = |name: &str, bytes: Vec<u8>| {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p.to_str().unwrap().to_owned()
+    };
+    let utf8 = q("q.pdxq", query.as_bytes().to_vec());
+    let bom = q(
+        "bom.pdxq",
+        [&[0xEF, 0xBB, 0xBF][..], query.as_bytes()].concat(),
+    );
+    let mut le = vec![0xFF, 0xFE];
+    le.extend(query.encode_utf16().flat_map(u16::to_le_bytes));
+    let le = q("le.pdxq", le);
+    let mut be = vec![0xFE, 0xFF];
+    be.extend(query.encode_utf16().flat_map(u16::to_be_bytes));
+    let be = q("be.pdxq", be);
+    let input = input.to_str().unwrap();
+
+    for file in [&utf8, &bom, &le, &be] {
+        for args in [
+            &["-r", "-f", file, input][..],
+            &["-r", input, "--from-file", file],
+        ] {
+            let (out, err, ok) = pdxq(args, b"");
+            assert!(ok, "{args:?}: {err}");
+            assert_eq!(out, b"ITA\n", "{args:?}");
+        }
+    }
+    // Input from stdin when no file is given.
+    let (out, err, ok) = pdxq(&["-r", "-f", &utf8], b"a = { id = ITA }");
+    assert!(ok, "{err}");
+    assert_eq!(out, b"ITA\n");
+
+    let cp932 = q("cp932.pdxq", b".a | select(.id == \"\x93\xfa\")".to_vec());
+    let (_, err, ok) = pdxq(&["-f", &cp932, input], b"");
+    assert!(!ok);
+    assert!(err.contains("UTF-8"), "{err}");
+
+    let (_, err, ok) = pdxq(&["-f", dir.join("missing").to_str().unwrap(), input], b"");
+    assert!(!ok);
+    assert!(err.contains("missing"), "{err}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
