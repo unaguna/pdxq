@@ -1,0 +1,192 @@
+use super::output::{to_json_value, to_pdx, to_raw};
+use super::*;
+
+const SRC: &str = "\
+# header
+@C = 1
+focus_tree = {
+\tid = GER_tree
+\tfocus = {
+\t\tid = GER_a
+\t\tcost = 10
+\t\tavailable = {
+\t\t\tdate > 1939.1.1
+\t\t\t# keep me
+\t\t\thas_country_flag = \"quoted flag\"
+\t\t}
+\t}
+\tfocus = { id = GER_b cost = -.15 } # dup
+\tfocus = { id = GER_c cost = @C }
+\tcolor = rgb { 168 28 35 }
+\tcountries = { GER ITA }
+}
+";
+
+fn query(q: &str) -> Vec<Val> {
+    let parsed = crate::parse_str(SRC).unwrap();
+    let input = input_of(parsed, Some("f.txt".into()));
+    let q = Query::parse(q).unwrap_or_else(|e| panic!("{}", e.render(q)));
+    q.run(&input, &Env::default()).unwrap()
+}
+
+/// Outputs in `-r` form, joined by `|`.
+fn raw(q: &str) -> String {
+    query(q).iter().map(to_raw).collect::<Vec<_>>().join("|")
+}
+
+fn pdx(q: &str) -> String {
+    query(q).iter().map(to_pdx).collect::<Vec<_>>().join("|")
+}
+
+fn run_err(q: &str) -> String {
+    let parsed = crate::parse_str(SRC).unwrap();
+    let input = input_of(parsed, None);
+    Query::parse(q)
+        .unwrap()
+        .run(&input, &Env::default())
+        .unwrap_err()
+        .message()
+}
+
+#[test]
+fn duplicate_keys_are_all_returned() {
+    assert_eq!(raw(".focus_tree.focus.id"), "GER_a|GER_b|GER_c");
+    assert_eq!(raw(".focus_tree.focus[1].id"), "GER_b");
+    assert_eq!(raw(".focus_tree.focus[-1].id"), "GER_c");
+    assert_eq!(raw(".focus_tree.focus[5].id"), "");
+    assert_eq!(raw("..id"), "GER_tree|GER_a|GER_b|GER_c");
+    assert_eq!(raw("..focus[0].id"), "GER_a");
+    assert_eq!(raw(".missing"), "");
+    // Scalar entries have no children: no error.
+    assert_eq!(raw("..id | .x"), "");
+}
+
+#[test]
+fn entries_and_operators() {
+    assert_eq!(pdx("..date"), "date > 1939.1.1");
+    assert_eq!(raw("..date | op"), ">");
+    assert_eq!(raw("..date | select(op == \">\") | value"), "1939.1.1");
+    assert_eq!(raw("..date | select(. > 1938.12.31) | key"), "date");
+    assert_eq!(raw("..date | select(. > 1939.1.1)"), "");
+    assert_eq!(raw("..has_country_flag | quoted"), "true");
+    assert_eq!(raw("..color | tag"), "rgb");
+    assert_eq!(raw("..color[]"), "168|28|35");
+    assert_eq!(raw(".focus_tree.countries | .[]"), "GER|ITA");
+    assert_eq!(raw(".focus_tree.countries.[1]"), "ITA");
+    assert_eq!(raw("..focus | line"), "5|14|15");
+    assert_eq!(raw("..date | file"), "f.txt");
+    assert_eq!(raw("..date | parent | parent | .id"), "GER_a");
+    assert_eq!(
+        raw(".focus_tree | keys | join(\",\")"),
+        "id,focus,focus,focus,color,countries"
+    );
+    assert_eq!(raw("..focus | has(\"available\")"), "true|false|false");
+}
+
+#[test]
+fn comparisons_on_scalars() {
+    assert_eq!(raw("..focus | select(.cost >= 10) | .id"), "GER_a");
+    assert_eq!(raw("..focus | select(.cost < 0) | .id"), "GER_b");
+    // A constant is neither greater nor less than a number.
+    assert_eq!(raw("..focus | select(.cost < 100) | .id"), "GER_a|GER_b");
+    assert_eq!(raw("..focus | select(.cost == \"@C\") | .id"), "GER_c");
+    assert_eq!(raw(".focus_tree.focus[0].cost * 2"), "20");
+    assert_eq!(raw("[..cost | tonumber?] | add"), "9.85");
+    assert_eq!(
+        raw("..id | select(test(\"^ger_[ab]$\"; \"i\"))"),
+        "GER_a|GER_b"
+    );
+    assert_eq!(
+        raw("..id | select(startswith(\"GER_\") and endswith(\"c\"))"),
+        "GER_c"
+    );
+}
+
+#[test]
+fn language_features() {
+    assert_eq!(raw("count(..focus)"), "3");
+    assert_eq!(raw("first(..focus.id)"), "GER_a");
+    assert_eq!(raw("[..focus.id] | length"), "3");
+    assert_eq!(raw("[..focus.id] | map(ascii_downcase) | .[0]"), "ger_a");
+    assert_eq!(
+        raw("..focus | \"\\(.id)=\\(.cost)\""),
+        "GER_a=10|GER_b=-.15|GER_c=@C"
+    );
+    assert_eq!(
+        raw("..focus as $f | $f.id | select(. == \"GER_b\")"),
+        "GER_b"
+    );
+    assert_eq!(raw("reduce (..cost | tonumber?) as $c (0; . + $c)"), "9.85");
+    assert_eq!(
+        raw("if count(..focus) > 2 then \"many\" else \"few\" end"),
+        "many"
+    );
+    assert_eq!(raw(".nothing // \"default\""), "default");
+    assert_eq!(raw("try error(\"x\") catch ."), "x");
+    assert_eq!(raw("[3, 1, 2] | sort | .[0]"), "1");
+    assert_eq!(raw("[..focus] | sort_by(.id) | .[-1].id"), "GER_c");
+    assert_eq!(raw("[..focus | .cost] | group_by(type) | length"), "1");
+    assert_eq!(raw("limit(2; ..focus.id)"), "GER_a|GER_b");
+    assert_eq!(raw(".focus_tree.focus[0].cost == 10.000"), "true");
+    assert_eq!(raw("\"yes\" == true"), "true");
+}
+
+#[test]
+fn pdx_output_keeps_comments_and_reindents() {
+    assert_eq!(
+        pdx(".focus_tree.focus[0].available"),
+        "available = {\n\tdate > 1939.1.1\n\t# keep me\n\thas_country_flag = \"quoted flag\"\n}"
+    );
+    assert_eq!(
+        pdx(".focus_tree.focus[1]"),
+        "focus = { id = GER_b cost = -.15 }"
+    );
+    assert_eq!(
+        pdx(".focus_tree.focus[1] | value"),
+        "{ id = GER_b cost = -.15 }"
+    );
+    assert_eq!(pdx("[..focus.id | value]"), "{ GER_a GER_b GER_c }");
+    assert_eq!(pdx("[..focus[1].id]"), "{\n\tid = GER_b\n}");
+    assert_eq!(pdx("\"a b\""), "\"a b\"");
+    assert_eq!(pdx(".focus_tree.color"), "color = rgb { 168 28 35 }");
+}
+
+#[test]
+fn json_output() {
+    let v = query(".focus_tree.focus[1]");
+    assert_eq!(
+        to_json_value(&v[0], false),
+        serde_json::json!({"key": "focus", "op": "=", "value": [
+            {"key": "id", "op": "=", "value": "GER_b"},
+            {"key": "cost", "op": "=", "value": "-.15"}
+        ]})
+    );
+    let v = query("..date");
+    assert_eq!(
+        to_json_value(&v[0], true),
+        serde_json::json!({"key": "date", "op": ">", "value": "1939.1.1", "line": 9, "path": "f.txt"})
+    );
+    let v = query("[1, 0.5, \"x\", null]");
+    assert_eq!(
+        to_json_value(&v[0], false),
+        serde_json::json!([1, 0.5, "x", null])
+    );
+}
+
+#[test]
+fn runtime_errors() {
+    assert!(run_err("..date | value | .x").contains("cannot get .x"));
+    assert!(run_err("1 | .x").contains("cannot get .x"));
+    assert!(run_err("..id | .[]").contains("cannot iterate"));
+    assert!(run_err("nosuch").contains("nosuch/0 is not defined"));
+    assert!(run_err("..focus[0].id * 2").contains("cannot multiply"));
+}
+
+#[test]
+fn syntax_error_rendering() {
+    let e = Query::parse(".a |").unwrap_err();
+    assert_eq!(
+        e.render(".a |"),
+        "unexpected end of query\n    .a |\n        ^"
+    );
+}
