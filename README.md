@@ -14,6 +14,8 @@ HOI4 のファイルを **jq に似たクエリ言語で直接** 検索できま
 
 ## インストール
 
+Rust 1.88 以降が必要です。
+
 ```sh
 cargo install --git https://github.com/unaguna/pdxq
 ```
