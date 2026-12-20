@@ -105,8 +105,8 @@ jq では JSON の値が流れますが、pdxq では **エントリ**（`key op
 # キーを指定してテキストを表示する
 pdxq -r '.l_english.GER_army_reform' localisation/english/
 
-# テキストに "Kaiser" を含むキー（ファイル名と行番号付き）
-pdxq --with-location -r '.l_english[] | select(test("Kaiser")) | key' localisation/
+# テキストに "Kaiser" を含むエントリ（ファイル名と行番号付き）
+pdxq --with-location '.l_english[] | select(test("Kaiser"))' localisation/
 
 # 言語を問わずキーを探す
 pdxq --with-location '..GER_army_reform' localisation/
