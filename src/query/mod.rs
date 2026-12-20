@@ -7,11 +7,13 @@
 
 mod eval;
 mod lexer;
+mod loc_table;
 pub mod output;
 mod parser;
 pub mod value;
 
 pub use eval::{Env, RunError};
+pub use loc_table::LocTable;
 pub use value::{Doc, Node, Val};
 
 use std::fmt;

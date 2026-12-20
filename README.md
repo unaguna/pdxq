@@ -76,6 +76,7 @@ jq では JSON の値が流れますが、pdxq では **エントリ**（`key op
 | `line` / `file` | 行番号とファイル名 |
 | `quoted` | 値が `"` で囲まれていたか |
 | `tag` | `rgb` `hsv` などの型タグ |
+| `loc` | キーに対応する localisation のテキスト（`--loc` で読み込んだもの）。ないときは `null` |
 | `version` | localisation の `KEY:0` の番号（文字列）。ないときは `null` |
 | `parent` | 親のエントリ |
 | `keys` / `has("k")` | ブロック内のキーの配列（重複を含む）／キーがあるか |
@@ -120,6 +121,26 @@ pdxq --with-location '..GER_army_reform' localisation/
 - シングルクォート（`'text'`）や複数行のテキスト（`|` `>`）はゲームが読めないため、対応していません。
 - `--to-json` と `--from-json` はまだ localisation に対応していません。
 
+### ID から表示名を引く（--loc）
+
+`--loc` で localisation を読み込んでおくと、クエリの中で `loc` を使って、ID などのキーからテキストを引けます。
+
+```sh
+# フォーカスの ID と表示名
+pdxq --loc localisation/ -r '..focus | "\(.id)\t\(.id | loc)"' common/national_focus/
+
+# ローカライズが抜けているフォーカス
+pdxq --loc localisation/ -r '..focus.id | select(loc == null)' common/national_focus/
+
+# テキストがどのファイルの何行目にあるか
+pdxq --loc localisation/ --with-location '..focus.id | loc' common/national_focus/germany.txt
+```
+
+- `--loc` にはファイルかディレクトリを指定します。何回でも指定できます。ディレクトリからは、名前が `l_<言語>.yml` で終わるファイルを読みます。
+- 読む言語は `--lang` で指定します（既定は `english`。`--lang japanese` なら `l_japanese:` の下を読む）。
+- `loc` の結果は localisation のエントリです。`-r` ではテキストだけ、`--with-location` では場所付きで表示されます。
+- 同じキーが何度も定義されているときは、`replace` という名前のフォルダーの中のファイルを先にし、あとはファイル名の順（`--loc` を複数指定したときは指定の順）で、最初の定義を使います。重複があったことは警告で知らせます。
+
 ### 出力
 
 | オプション | 説明 |
@@ -132,6 +153,8 @@ pdxq --with-location '..GER_army_reform' localisation/
 | `-n`, `--null-input` | ファイルを読まず、`null` を入力にする |
 | `-s`, `--slurp` | 全ファイルの配列を入力にして 1 回だけ実行する |
 | `--arg 名前 値` | `$名前` に文字列を設定する |
+| `--loc パス` | `loc` で使う localisation を読み込む（ファイルかディレクトリ。複数指定可） |
+| `--lang 言語` | `--loc` で読む言語（既定は `english`） |
 | `-f ファイル`, `--from-file ファイル` | クエリをファイルから読む。このとき位置引数はすべて入力ファイルになる |
 | `-q`, `--quiet` | パーサーの警告を表示しない |
 
@@ -226,6 +249,7 @@ foo { a }                →  {"key": "foo", "op": "", "value": [...]}
 | `value` | 値。スカラーは文字列、ブロックはエントリの配列 |
 | `quoted` / `key_quoted` | 値／キーが `"` で囲まれていた |
 | `tag` | `rgb` `hsv` などの型タグ |
+| `loc` | キーに対応する localisation のテキスト（`--loc` で読み込んだもの）。ないときは `null` |
 | `version` | localisation の `KEY:0` の番号（文字列）。ないときは `null` |
 | `trivia` | 既定と異なる空白・コメント（下記） |
 | `unclosed` | ファイル末尾までに `}` で閉じられていなかった |

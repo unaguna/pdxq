@@ -234,3 +234,63 @@ fn to_json_rejects_localisation() {
     assert_eq!(c, 1);
     assert!(err.contains("cannot be converted to JSON"), "{err}");
 }
+
+const SCRIPT: &[u8] = b"focus = { id = A } focus = { id = B } focus = { id = C }";
+
+#[test]
+fn loc_function() {
+    let dir = "tests/fixtures/loc_table";
+    // The first definition wins, except that `replace/` comes first.
+    let (out, err, c) = code(
+        &["--loc", dir, "-r", r#"..focus | "\(.id)\t\(.id | loc)""#],
+        SCRIPT,
+    );
+    assert_eq!(
+        (out.as_str(), c),
+        ("A\tfirst A\nB\treplaced B\nC\tnull\n", 0),
+        "{err}"
+    );
+    assert!(
+        err.contains("2 texts have a key that was already defined"),
+        "{err}"
+    );
+
+    let (out, _, _) = code(
+        &["-q", "--loc", dir, "-r", "..focus.id | select(loc == null)"],
+        SCRIPT,
+    );
+    assert_eq!(out, "C\n");
+
+    let (out, _, _) = code(
+        &["-q", "--loc", dir, "--with-location", ".focus[0].id | loc"],
+        SCRIPT,
+    );
+    assert_eq!(
+        out,
+        "tests/fixtures/loc_table/a_l_english.yml:2: A: \"first A\"\n"
+    );
+
+    let (out, _, _) = code(
+        &["--loc", dir, "--lang", "german", "-r", ".focus[0].id | loc"],
+        SCRIPT,
+    );
+    assert_eq!(out, "deutsch\n");
+
+    // A file can be given directly, and strings work as keys.
+    let (out, _, _) = code(
+        &[
+            "-q",
+            "--loc",
+            "tests/fixtures/loc_table/b_l_english.yml",
+            "-n",
+            "-r",
+            r#""A" | loc"#,
+        ],
+        b"",
+    );
+    assert_eq!(out, "second A\n");
+
+    let (_, err, c) = code(&["-n", r#""A" | loc"#], b"");
+    assert_eq!(c, 5);
+    assert!(err.contains("--loc"), "{err}");
+}
