@@ -47,7 +47,7 @@ pdxq -r '[..focus.cost] | group_by(.) | map("\(.[0])\t\(length)") | .[]' common/
 pdxq -s -r '[.[] | ..focus.id] | length' common/national_focus/
 ```
 
-ディレクトリを指定すると、`.txt` `.gui` `.gfx` `.mod` `.asset` を再帰的に探します。ファイルごとにクエリを実行します。
+ディレクトリを指定すると、`.txt` `.gui` `.gfx` `.mod` `.asset` と、localisation ファイル（名前が `l_english.yml` のように `l_<言語>.yml` で終わるもの）を再帰的に探します。ファイルごとにクエリを実行します。
 
 ### エントリが流れる
 
@@ -76,6 +76,7 @@ jq では JSON の値が流れますが、pdxq では **エントリ**（`key op
 | `line` / `file` | 行番号とファイル名 |
 | `quoted` | 値が `"` で囲まれていたか |
 | `tag` | `rgb` `hsv` などの型タグ |
+| `version` | localisation の `KEY:0` の番号（文字列）。ないときは `null` |
 | `parent` | 親のエントリ |
 | `keys` / `has("k")` | ブロック内のキーの配列（重複を含む）／キーがあるか |
 | `isblock` / `isscalar` | 値がブロックか／スカラーか |
@@ -95,6 +96,29 @@ jq では JSON の値が流れますが、pdxq では **エントリ**（`key op
 - 数値と、数値でない文字列（`@COST` など）の大小比較は常に偽です。`select(.cost >= 10)` は定数を使っているフォーカスを返しません。
 - `yes` / `no` は `true` / `false` と等しいとみなします。ただし真偽の判定は jq と同じく `false` と `null` だけが偽で、`no` は真です。`select(.x == yes)` のように比べてください。
 - クエリの中の文字列は `"GER"` のように引用符で囲みます。数値 `10`、日付 `1939.1.1`、`yes`、`no` はそのまま書けます。
+
+### localisation ファイル
+
+`.yml`（と `.yaml`）は localisation ファイルとして読みます。言語の見出し（`l_english:`）が 1 つのブロックになり、その中に各テキストが `キー = テキスト` のエントリとして並びます。そのため、ほかのファイルと同じクエリが使えます。
+
+```sh
+# キーを指定してテキストを表示する
+pdxq -r '.l_english.GER_army_reform' localisation/english/
+
+# テキストに "Kaiser" を含むキー（ファイル名と行番号付き）
+pdxq --with-location -r '.l_english[] | select(test("Kaiser")) | key' localisation/
+
+# 言語を問わずキーを探す
+pdxq --with-location '..GER_army_reform' localisation/
+```
+
+- ゲームと同じく、`KEY:0 "text"` の番号は省略でき、字下げの有無や深さも問いません（YAML 風の `  KEY: "text"` も読めます）。番号は `version` で取り出せます。
+- テキストは、最初の `"` から、そのあとに空白か `# コメント` しかない `"` までです。`"§Y"Expert"§!"` のように中の `"` がエスケープされていなくても読めます。
+- クエリでは、テキストはゲームで表示される形になります。`\"` は `"` になり、`\n` などほかのエスケープは書かれたまま残ります。
+- 結果のエントリは `KEY:0 "text"` の形で表示します。このとき中の `"` は `\"` と書きます。
+- 標準入力は、最初の行（空行とコメントを除く）が `l_english:` のような見出しなら localisation として読みます。
+- シングルクォート（`'text'`）や複数行のテキスト（`|` `>`）はゲームが読めないため、対応していません。
+- `--to-json` と `--from-json` はまだ localisation に対応していません。
 
 ### 出力
 
@@ -169,7 +193,7 @@ pdxq --to-json -c common/ideas | jq -c '...' | pdxq --from-json --write
 | `-w`, `--write` | `--from-json` で、各 JSON の `path` のファイルに書き込む |
 | `-q`, `--quiet` | 警告を表示しない |
 
-`map/*.txt` の一部（CSV）や `localisation/*.yml` は Clausewitz 形式ではないので対象外です。
+`map/*.txt` の一部（CSV）は Clausewitz 形式ではないので対象外です。localisation ファイル（`.yml`）もまだ対象外です。
 
 ## JSON の形式
 
@@ -202,6 +226,7 @@ foo { a }                →  {"key": "foo", "op": "", "value": [...]}
 | `value` | 値。スカラーは文字列、ブロックはエントリの配列 |
 | `quoted` / `key_quoted` | 値／キーが `"` で囲まれていた |
 | `tag` | `rgb` `hsv` などの型タグ |
+| `version` | localisation の `KEY:0` の番号（文字列）。ないときは `null` |
 | `trivia` | 既定と異なる空白・コメント（下記） |
 | `unclosed` | ファイル末尾までに `}` で閉じられていなかった |
 | `line` | 行番号（`--with-location` のとき） |
@@ -237,7 +262,7 @@ cargo test
 # 実際の MOD で可逆性を確かめる
 git clone --depth 1 https://github.com/Kaiserreich/Kaiserreich-HOI4.git
 cargo run --release --example roundtrip -- Kaiserreich-HOI4/common Kaiserreich-HOI4/events \
-  Kaiserreich-HOI4/history Kaiserreich-HOI4/interface Kaiserreich-HOI4/map
+  Kaiserreich-HOI4/history Kaiserreich-HOI4/interface Kaiserreich-HOI4/map Kaiserreich-HOI4/localisation
 ```
 
 ファイル形式の調査結果は [調査ドキュメント](https://claude.ai/artifact/GCqy4WVutYMT1jQnTPxyo1) にあります。

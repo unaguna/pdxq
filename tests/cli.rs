@@ -183,3 +183,54 @@ fn query_from_file() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+const LOC_DIR: &str = "tests/fixtures/localisation";
+const LOC: &str = "tests/fixtures/localisation/focus_l_english.yml";
+
+#[test]
+fn query_localisation() {
+    let (out, err, c) = code(&["-r", ".l_english.GER_army_reform", LOC], b"");
+    assert_eq!((out.as_str(), c), ("Army Reform\n", 0), "{err}");
+
+    // `\"` and unescaped inner quotes both mean `"`; `\n` is kept as written.
+    let (out, _, _) = code(&["-r", ".l_english.GER_quote", LOC], b"");
+    assert_eq!(out, "§Y\"Expert\"§! and \"Lineage\"\n");
+    let (out, _, _) = code(&["-r", ".l_english.GER_army_reform_desc", LOC], b"");
+    assert_eq!(out, "Rebuild the §YReichswehr§!.\\nNow.\n");
+
+    // Entries are printed in the localisation syntax.
+    let (out, _, _) = code(&[".l_english.GER_quote", LOC], b"");
+    assert_eq!(
+        out,
+        "GER_quote: \"§Y\\\"Expert\\\"§! and \\\"Lineage\\\"\" # both forms\n"
+    );
+    let (out, _, _) = code(&["-r", ".l_english[] | version", LOC], b"");
+    assert_eq!(out, "0\n0\nnull\n");
+
+    // Directories: only `*l_<language>.yml`, YAML-style indentation and all.
+    let (out, err, _) = code(
+        &["--with-location", "-r", "..GER_army_reform", LOC_DIR],
+        b"",
+    );
+    assert_eq!(
+        out,
+        "tests/fixtures/localisation/GER - Germany l_japanese.yml:3: 陸軍改革\n\
+         tests/fixtures/localisation/focus_l_english.yml:3: Army Reform\n"
+    );
+    assert_eq!(err, "");
+
+    // stdin is recognised by its language header.
+    let (out, _, _) = code(&["-r", ".l_german.A"], b"l_german:\n  A: \"x\"\n");
+    assert_eq!(out, "x\n");
+
+    // The whole file is printed back as it was, apart from the BOM.
+    let (out, _, _) = code(&["."], b"l_english:\n A:0 \"x\" # c\n\n B: \"y\"\n");
+    assert_eq!(out, "l_english:\n A:0 \"x\" # c\n\n B: \"y\"\n");
+}
+
+#[test]
+fn to_json_rejects_localisation() {
+    let (_, err, c) = code(&["--to-json", LOC], b"");
+    assert_eq!(c, 1);
+    assert!(err.contains("cannot be converted to JSON"), "{err}");
+}

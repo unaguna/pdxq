@@ -4,7 +4,9 @@
 //! a missing `}` at the end of the file are accepted (and reported as
 //! warnings) without losing any text.
 
-use crate::cst::{Block, Document, Encoding, Format, Entry, Key, Operator, Scalar, Value, is_value_tag};
+use crate::cst::{
+    Block, Document, Encoding, Entry, Format, Key, Operator, Scalar, Value, is_value_tag,
+};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

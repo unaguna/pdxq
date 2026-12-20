@@ -30,8 +30,8 @@ pub fn is_localisation_path(path: &Path) -> bool {
 
 /// Whether a file found in a directory is a localisation file: a `.yml`
 /// whose name ends with `l_<language>`, like the game requires
-/// (`focus_l_english.yml`, `l_german.yml`).  Other `.yml` files, such as CI
-/// settings, are skipped.
+/// (`focus_l_english.yml`, `GER - Germany l_english.yml`).  Other `.yml`
+/// files, such as CI settings, are skipped.
 pub fn is_localisation_file_name(path: &Path) -> bool {
     if !path
         .extension()
@@ -45,10 +45,10 @@ pub fn is_localisation_file_name(path: &Path) -> bool {
     };
     let stem = stem.to_ascii_lowercase();
     stem.match_indices("l_").any(|(i, _)| {
-        let rest = &stem[i + 2..];
-        (i == 0 || stem.as_bytes()[i - 1] == b'_')
-            && !rest.is_empty()
-            && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        let lang = &stem[i + 2..];
+        (i == 0 || !stem.as_bytes()[i - 1].is_ascii_alphanumeric())
+            && !lang.is_empty()
+            && lang.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
     })
 }
 
@@ -155,7 +155,10 @@ pub fn parse_str(text: &str) -> Parsed {
                 }
                 let entry = Entry {
                     before: Some(before),
-                    key: Some(key(line.version.map(str::to_owned), line.after_op.to_string())),
+                    key: Some(key(
+                        line.version.map(str::to_owned),
+                        line.after_op.to_string(),
+                    )),
                     value: Value::Scalar(value.scalar),
                     after: Some(line.after.to_string()),
                     offset: offset + indent_len,
@@ -166,7 +169,10 @@ pub fn parse_str(text: &str) -> Parsed {
                         _ => unreachable!(),
                     },
                     None => {
-                        warn(&mut warnings, "entry before the language header (l_english:)");
+                        warn(
+                            &mut warnings,
+                            "entry before the language header (l_english:)",
+                        );
                         top.push(entry);
                     }
                 }
@@ -308,6 +314,73 @@ fn split_comment(s: &str) -> (&str, &str) {
     (text, &s[text.len()..])
 }
 
+/// The text the game shows for a quoted value: `\"` is read as `"`.
+/// Other backslash sequences, such as `\n`, are kept as written.
+pub fn unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some(d) => {
+                    out.push('\\');
+                    out.push(d);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The inverse of [`unescape`]: writes `"` as `\"`.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => out.push_str("\\\""),
+            // Keep `\x` a pair so that unescaping gives it back.
+            '\\' => {
+                out.push('\\');
+                if let Some(&d) = chars.peek()
+                    && d != '"'
+                {
+                    out.push(d);
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Replaces the text of every quoted value with what the game shows
+/// ([`unescape`]).  The query language works on this form; write it back
+/// with [`escape_document`].
+pub fn unescape_document(doc: &mut Document) {
+    map_texts(&mut doc.entries, &|s| unescape(s));
+}
+
+/// The inverse of [`unescape_document`].
+pub fn escape_document(doc: &mut Document) {
+    map_texts(&mut doc.entries, &|s| escape(s));
+}
+
+fn map_texts(entries: &mut [Entry], f: &dyn Fn(&str) -> String) {
+    for e in entries {
+        match &mut e.value {
+            Value::Scalar(s) if s.quoted => s.text = f(&s.text),
+            Value::Scalar(_) => {}
+            Value::Block(b) | Value::Tagged { block: b, .. } => map_texts(&mut b.entries, f),
+        }
+    }
+}
+
 /// Writes a localisation document back to text.  A parsed document is
 /// reproduced byte for byte.
 pub fn write_document(doc: &Document) -> String {
@@ -351,7 +424,11 @@ pub fn block_to_string(doc: &Document, e: &Entry) -> String {
 }
 
 fn depth_of(e: &Entry) -> usize {
-    if matches!(e.value, Value::Scalar(_)) { 1 } else { 0 }
+    if matches!(e.value, Value::Scalar(_)) {
+        1
+    } else {
+        0
+    }
 }
 
 fn write_entry(out: &mut String, doc: &Document, e: &Entry, first: bool, depth: usize) {
@@ -375,7 +452,12 @@ fn write_entry(out: &mut String, doc: &Document, e: &Entry, first: bool, depth: 
     }
     match &e.value {
         Value::Scalar(s) => {
-            out.push_str(e.key.as_ref().and_then(|k| k.after_op.as_deref()).unwrap_or(" "));
+            out.push_str(
+                e.key
+                    .as_ref()
+                    .and_then(|k| k.after_op.as_deref())
+                    .unwrap_or(" "),
+            );
             if s.quoted {
                 out.push('"');
                 out.push_str(&s.text);
@@ -414,7 +496,12 @@ mod tests {
             .map(|e| {
                 let k = e.key.as_ref().unwrap();
                 let Value::Scalar(s) = &e.value else { panic!() };
-                (k.scalar.text.clone(), k.version.clone(), s.text.clone(), s.quoted)
+                (
+                    k.scalar.text.clone(),
+                    k.version.clone(),
+                    s.text.clone(),
+                    s.quoted,
+                )
             })
             .collect()
     }
@@ -449,15 +536,34 @@ mod tests {
 
     #[test]
     fn file_names() {
-        assert!(is_localisation_file_name(Path::new("a/focus_l_english.yml")));
+        assert!(is_localisation_file_name(Path::new(
+            "a/focus_l_english.yml"
+        )));
         assert!(is_localisation_file_name(Path::new("l_simp_chinese.yml")));
-        assert!(!is_localisation_file_name(Path::new(".github/workflows/ci.yml")));
+        assert!(is_localisation_file_name(Path::new(
+            "GER - Germany l_english.yml"
+        )));
+        assert!(is_localisation_file_name(Path::new("02 x l_braz_por.yml")));
+        assert!(!is_localisation_file_name(Path::new("model.yml")));
+        assert!(!is_localisation_file_name(Path::new(
+            ".github/workflows/ci.yml"
+        )));
         assert!(!is_localisation_file_name(Path::new("focus_l_english.txt")));
     }
 
     #[test]
+    fn escapes() {
+        assert_eq!(unescape(r#"a \"b\" \n c\"#), r#"a "b" \n c\"#);
+        for t in [r#"a "b" \n c\"#, r#"x\\"y"#, r#"\"#, ""] {
+            assert_eq!(unescape(&escape(t)), t, "{t}");
+        }
+    }
+
+    #[test]
     fn sniffing() {
-        assert!(looks_like_localisation("\u{feff}# x\n\nl_english:\n A: \"b\""));
+        assert!(looks_like_localisation(
+            "\u{feff}# x\n\nl_english:\n A: \"b\""
+        ));
         assert!(!looks_like_localisation("focus_tree = {}"));
     }
 
