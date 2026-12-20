@@ -16,6 +16,8 @@ pub struct Document {
     pub bom: bool,
     /// How the file was decoded.
     pub encoding: Encoding,
+    /// Which syntax the file is written in.
+    pub format: Format,
     /// Line ending used for newly laid out text.
     pub newline: String,
     /// Indentation unit used for newly laid out text.
@@ -24,6 +26,21 @@ pub struct Document {
     pub entries: Vec<Entry>,
     /// Trivia after the last entry, up to the end of the file.
     pub end: Option<String>,
+}
+
+/// The syntax of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    /// Clausewitz / PDX script (`key = value`).
+    #[default]
+    Script,
+    /// A localisation file (`l_english:` followed by ` KEY:0 "text"`).
+    ///
+    /// Each language header is a top-level entry whose block holds the
+    /// texts.  Keys use [`Operator::Eq`], the number after `:` is in
+    /// [`Key::version`], and the whitespace between the `:` (or the number)
+    /// and the text is in [`Key::after_op`].
+    Localisation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +75,8 @@ pub struct Key {
     /// Trivia between the operator and the value.  Always empty when the
     /// operator is implicit.
     pub after_op: Option<String>,
+    /// Localisation files only: the number after the `:` (`KEY:0 "text"`).
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +193,7 @@ impl Document {
         Document {
             bom: false,
             encoding: Encoding::Utf8,
+            format: Format::Script,
             newline: "\n".to_string(),
             indent: "\t".to_string(),
             entries: Vec::new(),

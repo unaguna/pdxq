@@ -45,7 +45,9 @@ struct Cli {
     from_file: Option<PathBuf>,
 
     /// Input files or directories ("-" or nothing for stdin).
-    /// Directories are searched for .txt, .gui, .gfx, .mod and .asset files.
+    /// Directories are searched for .txt, .gui, .gfx, .mod and .asset files,
+    /// and (for queries) localisation files named like *l_english.yml.
+    /// Files ending in .yml or .yaml are read as localisation.
     files: Vec<PathBuf>,
 
     /// Query: print strings and scalar values as raw text, without key and quotes.
@@ -135,8 +137,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Expands directories into the script files they contain, sorted.
-fn collect_inputs(files: &[PathBuf]) -> io::Result<Vec<Option<PathBuf>>> {
+/// Expands directories into the script files they contain, sorted.  With
+/// `loc`, localisation files (`*l_english.yml` etc.) are included.
+fn collect_inputs(files: &[PathBuf], loc: bool) -> io::Result<Vec<Option<PathBuf>>> {
     if files.is_empty() {
         return Ok(vec![None]);
     }
@@ -146,7 +149,7 @@ fn collect_inputs(files: &[PathBuf]) -> io::Result<Vec<Option<PathBuf>>> {
             out.push(None);
         } else if f.is_dir() {
             let mut found = Vec::new();
-            walk(f, &mut found)?;
+            walk(f, loc, &mut found)?;
             found.sort();
             out.extend(found.into_iter().map(Some));
         } else {
@@ -156,15 +159,16 @@ fn collect_inputs(files: &[PathBuf]) -> io::Result<Vec<Option<PathBuf>>> {
     Ok(out)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn walk(dir: &Path, loc: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            walk(&path, out)?;
+            walk(&path, loc, out)?;
         } else if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            || (loc && pdxq::loc::is_localisation_file_name(&path))
         {
             out.push(path);
         }
@@ -187,7 +191,7 @@ fn run_to_json(cli: &Cli) -> io::Result<bool> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut ok = true;
-    for path in collect_inputs(&cli.files)? {
+    for path in collect_inputs(&cli.files, false)? {
         let name = path
             .as_ref()
             .map(|p| p.display().to_string())
@@ -200,6 +204,11 @@ fn run_to_json(cli: &Cli) -> io::Result<bool> {
                 continue;
             }
         };
+        if path.as_deref().is_some_and(pdxq::loc::is_localisation_path) {
+            eprintln!("pdxq: {name}: localisation files cannot be converted to JSON yet");
+            ok = false;
+            continue;
+        }
         let parsed = match pdxq::parse_bytes(&bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -393,13 +402,13 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
         run(&Val::Null, &mut out)?;
     } else {
         let mut inputs = Vec::new();
-        for path in collect_inputs(&files)? {
+        for path in collect_inputs(&files, true)? {
             let name = path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<stdin>".into());
             let parsed = match read_input(path.as_deref()) {
-                Ok(b) => pdxq::parse_bytes(&b).map_err(|e| format!("{name}:{e}")),
+                Ok(b) => pdxq::parse_file(&b, path.as_deref()).map_err(|e| format!("{name}:{e}")),
                 Err(e) => Err(format!("{name}: {e}")),
             };
             let parsed = match parsed {

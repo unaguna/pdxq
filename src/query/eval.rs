@@ -668,6 +668,7 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         | ("value", 0)
         | ("quoted", 0)
         | ("tag", 0)
+        | ("version", 0)
         | ("line", 0)
         | ("file", 0)
         | ("input_filename", 0)
@@ -761,6 +762,10 @@ fn node_fn(name: &str, input: &Val) -> Outs {
             },
             _ => input.clone(),
         },
+        "version" => entry
+            .and_then(|e| e.key.as_ref())
+            .and_then(|k| k.version.as_deref())
+            .map_or(Val::Null, Val::str),
         "quoted" => Val::Bool(node.and_then(Node::scalar).is_some_and(|s| s.quoted)),
         "tag" => match node.and_then(Node::entry).map(|e| &e.value) {
             Some(crate::cst::Value::Tagged { tag, .. }) => Val::str(tag.as_str()),

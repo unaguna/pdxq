@@ -114,6 +114,9 @@ impl ToJson<'_> {
         if let Some(k) = &e.key {
             m.insert("key".into(), k.scalar.text.clone().into());
             m.insert("op".into(), k.op.as_str().into());
+            if let Some(v) = &k.version {
+                m.insert("version".into(), v.clone().into());
+            }
             put("after_key", &k.after_key, self.layout.after_key());
             put(
                 "after_op",
@@ -387,6 +390,7 @@ fn entry(v: &Json, path: &str, top_level: bool) -> R<Entry> {
                 } else {
                     opt_str(trivia, "after_op", &tpath)?
                 },
+                version: None,
             })
         }
     };

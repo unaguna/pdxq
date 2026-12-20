@@ -4,7 +4,7 @@
 //! reproduced byte for byte.  Trivia that is `None` gets the default layout
 //! described by [`Layout`].
 
-use crate::cst::{Block, Document, Encoding, Entry, Value};
+use crate::cst::{Block, Document, Encoding, Entry, Format, Value};
 use crate::parser::{bare_len, is_delim};
 
 /// Where an entry sits, which decides its default layout.
@@ -74,6 +74,9 @@ impl Layout<'_> {
 
 /// Writes a document to text (without encoding it to bytes).
 pub fn write_document(doc: &Document) -> String {
+    if doc.format == Format::Localisation {
+        return crate::loc::write_document(doc);
+    }
     let mut w = Writer {
         out: String::new(),
         layout: Layout::of(doc),
@@ -267,6 +270,7 @@ mod tests {
                 after_key: None,
                 op: Operator::Eq,
                 after_op: None,
+                version: None,
             }),
             value: v,
             after: None,
