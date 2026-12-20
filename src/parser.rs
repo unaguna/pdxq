@@ -4,7 +4,7 @@
 //! a missing `}` at the end of the file are accepted (and reported as
 //! warnings) without losing any text.
 
-use crate::cst::{Block, Document, Encoding, Entry, Key, Operator, Scalar, Value, is_value_tag};
+use crate::cst::{Block, Document, Encoding, Format, Entry, Key, Operator, Scalar, Value, is_value_tag};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +50,15 @@ pub struct Parsed {
 
 /// Decodes raw bytes and parses them.
 pub fn parse_bytes(bytes: &[u8]) -> Result<Parsed, ParseError> {
+    decode_and_parse(bytes, parse_str)
+}
+
+/// Strips a UTF-8 BOM, decodes the rest (as Latin-1 if it is not UTF-8) and
+/// parses it with `parse`.
+pub(crate) fn decode_and_parse(
+    bytes: &[u8],
+    parse: impl FnOnce(&str) -> Result<Parsed, ParseError>,
+) -> Result<Parsed, ParseError> {
     let (bom, rest) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
         Some(rest) => (true, rest),
         None => (false, bytes),
@@ -58,7 +67,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Parsed, ParseError> {
         Ok(s) => (s.to_string(), Encoding::Utf8),
         Err(_) => (rest.iter().map(|&b| b as char).collect(), Encoding::Latin1),
     };
-    let mut parsed = parse_str(&text)?;
+    let mut parsed = parse(&text)?;
     parsed.document.bom = bom;
     parsed.document.encoding = encoding;
     if encoding == Encoding::Latin1 {
@@ -89,6 +98,7 @@ pub fn parse_str(text: &str) -> Result<Parsed, ParseError> {
     let document = Document {
         bom,
         encoding: Encoding::Utf8,
+        format: Format::Script,
         newline: detect_newline(text).to_string(),
         indent: detect_indent(text),
         entries,
@@ -101,7 +111,7 @@ pub fn parse_str(text: &str) -> Result<Parsed, ParseError> {
     })
 }
 
-fn detect_newline(text: &str) -> &'static str {
+pub(crate) fn detect_newline(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
@@ -344,6 +354,7 @@ impl<'a> Parser<'a> {
                                 after_key: Some(after_key),
                                 op,
                                 after_op: Some(after_op),
+                                version: None,
                             };
                             (Some(key), value)
                         }
@@ -354,6 +365,7 @@ impl<'a> Parser<'a> {
                                 after_key: Some(after_key),
                                 op: Operator::Implicit,
                                 after_op: Some(String::new()),
+                                version: None,
                             };
                             (Some(key), self.block(at)?)
                         }
