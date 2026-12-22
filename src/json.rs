@@ -29,8 +29,8 @@ use serde_json::{Map, Value as Json};
 pub struct ToJsonOptions<'a> {
     /// Keep comments and layout (needed for a lossless round trip).
     pub trivia: bool,
-    /// Source text, to add a `line` field to every entry.
-    pub source: Option<&'a str>,
+    /// Line index of the source text, to add a `line` field to every entry.
+    pub lines: Option<&'a crate::cst::LineIndex>,
     /// Path to record in the document.
     pub path: Option<&'a str>,
 }
@@ -162,9 +162,8 @@ impl ToJson<'_> {
                 m.insert("unclosed".into(), true.into());
             }
         }
-        if let Some(src) = self.opts.source {
-            let (line, _) = crate::cst::line_col(src, e.offset);
-            m.insert("line".into(), line.into());
+        if let Some(lines) = self.opts.lines {
+            m.insert("line".into(), lines.line(e.offset).into());
         }
         Json::Object(m)
     }

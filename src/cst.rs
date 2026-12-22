@@ -225,6 +225,33 @@ impl Default for Document {
     }
 }
 
+/// The start offsets of all lines of a text, to find the line of a byte
+/// offset in `O(log n)`.  Build it once per file instead of calling
+/// [`line_col`] for every entry, which scans the text from the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineIndex {
+    /// Byte offset of the start of each line; the first is always 0.
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(src: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            src.bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'\n')
+                .map(|(i, _)| i + 1),
+        );
+        LineIndex { starts }
+    }
+
+    /// The 1-based line that contains the byte at `offset`.
+    pub fn line(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&s| s <= offset)
+    }
+}
+
 /// Converts a byte offset into a 1-based (line, column) pair.  The column
 /// counts characters.
 pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
@@ -236,4 +263,27 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
         None => before.chars().count() + 1,
     };
     (line, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_index_matches_line_col() {
+        for src in [
+            "",
+            "a",
+            "a\nb",
+            "a\r\nb\n\nc\n",
+            "\n\n",
+            "é = ü\nx = { y }\n",
+        ] {
+            let idx = LineIndex::new(src);
+            let offsets = (0..=src.len() + 2).filter(|&o| o > src.len() || src.is_char_boundary(o));
+            for off in offsets {
+                assert_eq!(idx.line(off), line_col(src, off).0, "{src:?} at {off}");
+            }
+        }
+    }
 }

@@ -99,7 +99,7 @@ fn node_json(n: &Node, with_location: bool) -> Json {
     let path = n.doc.path.as_deref();
     let opts = ToJsonOptions {
         trivia: false,
-        source: with_location.then_some(n.doc.source.as_str()),
+        lines: with_location.then(|| n.doc.lines()),
         path,
     };
     let Some(e) = n.entry() else {

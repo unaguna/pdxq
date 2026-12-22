@@ -95,6 +95,7 @@ pub fn input_of(parsed: crate::Parsed, path: Option<String>) -> Val {
         document,
         source: parsed.source,
         path,
+        lines: Default::default(),
     })))
 }
 
