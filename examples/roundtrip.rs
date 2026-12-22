@@ -56,7 +56,7 @@ fn main() {
             println!("FAIL ({what}) {}", f.display());
             failures += 1;
         };
-        if pdxq::write_bytes(&parsed.document) != bytes {
+        if pdxq::write_bytes(&parsed.document).as_ref() != Ok(&bytes) {
             fail("cst");
             continue;
         }
@@ -74,7 +74,7 @@ fn main() {
         );
         let full: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
-        if pdxq::write_bytes(&from_json(&full).unwrap()) != bytes {
+        if pdxq::write_bytes(&from_json(&full).unwrap()).as_ref() != Ok(&bytes) {
             fail("json");
             continue;
         }

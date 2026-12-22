@@ -13,7 +13,7 @@ pub mod query;
 pub mod writer;
 
 pub use parser::{ParseError, Parsed, Warning, parse_bytes, parse_str};
-pub use writer::{write_bytes, write_document};
+pub use writer::{EncodeError, write_bytes, write_document};
 
 /// Parses a file in the syntax its name suggests: localisation for `.yml`
 /// and `.yaml`, PDX script otherwise.  Without a name (stdin), localisation

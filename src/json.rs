@@ -48,8 +48,8 @@ pub fn to_json(doc: &Document, opts: &ToJsonOptions) -> Json {
     if doc.bom {
         m.insert("bom".into(), true.into());
     }
-    if doc.encoding == Encoding::Latin1 {
-        m.insert("encoding".into(), "latin1".into());
+    if doc.encoding != Encoding::Utf8 {
+        m.insert("encoding".into(), doc.encoding.name().into());
     }
     m.insert("newline".into(), doc.newline.clone().into());
     m.insert("indent".into(), doc.indent.clone().into());
@@ -290,6 +290,7 @@ pub fn from_json(v: &Json) -> R<Document> {
     doc.bom = opt_bool(m, "bom", "$")?;
     doc.encoding = match opt_str(m, "encoding", "$")?.as_deref() {
         None | Some("utf-8" | "utf8") => Encoding::Utf8,
+        Some("windows-1252" | "cp1252") => Encoding::Windows1252,
         Some("latin1") => Encoding::Latin1,
         Some(other) => return err("$.encoding", format!("unknown encoding \"{other}\"")),
     };

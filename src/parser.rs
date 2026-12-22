@@ -55,7 +55,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Parsed, ParseError> {
     decode_and_parse(bytes, parse_str)
 }
 
-/// Strips a UTF-8 BOM, decodes the rest (as Latin-1 if it is not UTF-8) and
+/// Strips a UTF-8 BOM, decodes the rest (as Windows-1252 if it is not UTF-8) and
 /// parses it with `parse`.
 pub(crate) fn decode_and_parse(
     bytes: &[u8],
@@ -67,16 +67,19 @@ pub(crate) fn decode_and_parse(
     };
     let (text, encoding) = match std::str::from_utf8(rest) {
         Ok(s) => (s.to_string(), Encoding::Utf8),
-        Err(_) => (rest.iter().map(|&b| b as char).collect(), Encoding::Latin1),
+        Err(_) => {
+            let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(rest);
+            (text.into_owned(), Encoding::Windows1252)
+        }
     };
     let mut parsed = parse(&text)?;
     parsed.document.bom = bom;
     parsed.document.encoding = encoding;
-    if encoding == Encoding::Latin1 {
+    if encoding == Encoding::Windows1252 {
         parsed.warnings.insert(
             0,
             Warning {
-                message: "file is not valid UTF-8; decoded as Latin-1".into(),
+                message: "file is not valid UTF-8; decoded as Windows-1252".into(),
                 line: 1,
                 column: 1,
             },
