@@ -1,6 +1,6 @@
 use clap::Parser;
 use pdxq::json::{ToJsonOptions, from_json, to_json};
-use pdxq::query::{Env, Query, Val, output};
+use pdxq::query::{Env, LocTable, Query, Val, output};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -45,7 +45,9 @@ struct Cli {
     from_file: Option<PathBuf>,
 
     /// Input files or directories ("-" or nothing for stdin).
-    /// Directories are searched for .txt, .gui, .gfx, .mod and .asset files.
+    /// Directories are searched for .txt, .gui, .gfx, .mod and .asset files,
+    /// and (for queries) localisation files named like *l_english.yml.
+    /// Files ending in .yml or .yaml are read as localisation.
     files: Vec<PathBuf>,
 
     /// Query: print strings and scalar values as raw text, without key and quotes.
@@ -71,6 +73,17 @@ struct Cli {
     /// Query: set $NAME to the string VALUE.
     #[arg(long, num_args = 2, value_names = ["NAME", "VALUE"], action = clap::ArgAction::Append)]
     arg: Vec<String>,
+
+    /// Query: load localisation texts from PATH (a file or a directory) for
+    /// the `loc` function. Can be given more than once. Texts in a folder
+    /// named "replace" come first; otherwise the first definition of a key
+    /// is used.
+    #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+    loc: Vec<PathBuf>,
+
+    /// Query: the language that --loc loads (the "l_<LANG>:" header).
+    #[arg(long, value_name = "LANG", default_value = "english")]
+    lang: String,
 
     /// --to-json, --json: print each JSON document on one line.
     #[arg(short, long)]
@@ -135,8 +148,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Expands directories into the script files they contain, sorted.
-fn collect_inputs(files: &[PathBuf]) -> io::Result<Vec<Option<PathBuf>>> {
+/// Expands directories into the script files they contain, sorted.  With
+/// `loc`, localisation files (`*l_english.yml` etc.) are included.
+fn collect_inputs(files: &[PathBuf], loc: bool) -> io::Result<Vec<Option<PathBuf>>> {
     if files.is_empty() {
         return Ok(vec![None]);
     }
@@ -146,7 +160,7 @@ fn collect_inputs(files: &[PathBuf]) -> io::Result<Vec<Option<PathBuf>>> {
             out.push(None);
         } else if f.is_dir() {
             let mut found = Vec::new();
-            walk(f, &mut found)?;
+            walk(f, loc, &mut found)?;
             found.sort();
             out.extend(found.into_iter().map(Some));
         } else {
@@ -156,15 +170,16 @@ fn collect_inputs(files: &[PathBuf]) -> io::Result<Vec<Option<PathBuf>>> {
     Ok(out)
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn walk(dir: &Path, loc: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            walk(&path, out)?;
+            walk(&path, loc, out)?;
         } else if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            || (loc && pdxq::loc::is_localisation_file_name(&path))
         {
             out.push(path);
         }
@@ -187,7 +202,7 @@ fn run_to_json(cli: &Cli) -> io::Result<bool> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut ok = true;
-    for path in collect_inputs(&cli.files)? {
+    for path in collect_inputs(&cli.files, false)? {
         let name = path
             .as_ref()
             .map(|p| p.display().to_string())
@@ -200,6 +215,11 @@ fn run_to_json(cli: &Cli) -> io::Result<bool> {
                 continue;
             }
         };
+        if path.as_deref().is_some_and(pdxq::loc::is_localisation_path) {
+            eprintln!("pdxq: {name}: localisation files cannot be converted to JSON yet");
+            ok = false;
+            continue;
+        }
         let parsed = match pdxq::parse_bytes(&bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -369,6 +389,15 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
     for pair in cli.arg.chunks(2) {
         env = env.bind(&pair[0], Val::str(pair[1].as_str()));
     }
+    if !cli.loc.is_empty() {
+        match load_loc(cli) {
+            Ok(table) => env = env.with_loc(table),
+            Err(e) => {
+                eprintln!("pdxq: {e}");
+                return Ok(ExitCode::from(EXIT_USAGE));
+            }
+        }
+    }
 
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -401,13 +430,13 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
         run(&Val::Null, &mut out)?;
     } else {
         let mut inputs = Vec::new();
-        for path in collect_inputs(&files)? {
+        for path in collect_inputs(&files, true)? {
             let name = path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<stdin>".into());
             let parsed = match read_input(path.as_deref()) {
-                Ok(b) => pdxq::parse_bytes(&b).map_err(|e| format!("{name}:{e}")),
+                Ok(b) => pdxq::parse_file(&b, path.as_deref()).map_err(|e| format!("{name}:{e}")),
                 Err(e) => Err(format!("{name}: {e}")),
             };
             let parsed = match parsed {
@@ -443,6 +472,65 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
         code = EXIT_FALSY;
     }
     Ok(ExitCode::from(code))
+}
+
+/// Reads the localisation files named by --loc into a table.
+fn load_loc(cli: &Cli) -> Result<LocTable, String> {
+    let mut files = Vec::new();
+    for p in &cli.loc {
+        if p.is_dir() {
+            let mut found = Vec::new();
+            walk_loc(p, &mut found).map_err(|e| format!("{}: {e}", p.display()))?;
+            found.sort();
+            files.extend(found);
+        } else {
+            files.push(p.clone());
+        }
+    }
+    // Files in a `replace` folder override the others.
+    let in_replace = |p: &PathBuf| {
+        p.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case("replace"))
+    };
+    files.sort_by_key(|p| !in_replace(p));
+
+    let mut table = LocTable::new();
+    for path in files {
+        let name = path.display().to_string();
+        let bytes = std::fs::read(&path).map_err(|e| format!("{name}: {e}"))?;
+        let parsed = pdxq::loc::parse_bytes(&bytes);
+        if !cli.quiet {
+            for w in &parsed.warnings {
+                eprintln!("pdxq: {name}:{w}");
+            }
+        }
+        table.add(&pdxq::query::input_of(parsed, Some(name)), &cli.lang);
+    }
+    if table.is_empty() && !cli.quiet {
+        eprintln!(
+            "pdxq: warning: --loc found no texts for l_{}; check --loc and --lang",
+            cli.lang
+        );
+    }
+    if table.duplicates() > 0 && !cli.quiet {
+        eprintln!(
+            "pdxq: warning: --loc: {} texts have a key that was already defined; the first one is used",
+            table.duplicates()
+        );
+    }
+    Ok(table)
+}
+
+fn walk_loc(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            walk_loc(&path, out)?;
+        } else if pdxq::loc::is_localisation_file_name(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn print_result(cli: &Cli, v: &Val, out: &mut impl Write) -> io::Result<()> {
