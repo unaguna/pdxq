@@ -1,8 +1,9 @@
 //! Printing query results as PDX script, raw text or JSON.
 
 use super::value::{Atom, Node, Val, fmt_num};
-use crate::cst::{Block, Document, Entry, Scalar, Value};
+use crate::cst::{Block, Document, Entry, Format, Scalar, Value};
 use crate::json::{ToJsonOptions, entry_to_json, to_json};
+use crate::loc;
 use crate::writer::{is_valid_bare, sanitize_quoted, write_document};
 use serde_json::Value as Json;
 
@@ -12,6 +13,11 @@ const INDENT: &str = "\t";
 /// bare or quoted scalars, arrays as `{ ... }`.  Comments inside blocks are
 /// kept; the text is re-indented to start at column 0.
 pub fn to_pdx(v: &Val) -> String {
+    if let Val::Node(n) = v
+        && n.doc.document.format == Format::Localisation
+    {
+        return loc_text(n);
+    }
     if let Val::Node(n) = v
         && n.is_root()
     {
@@ -23,6 +29,31 @@ pub fn to_pdx(v: &Val) -> String {
     doc.entries.push(val_entry(v, 0));
     doc.end = Some(String::new());
     write_document(&doc)
+}
+
+/// A node of a localisation file, written in the localisation syntax with
+/// `"` escaped as `\"`.
+fn loc_text(n: &Node) -> String {
+    let doc = &n.doc.document;
+    let escaped = |e: &Entry| {
+        let mut d = Document {
+            entries: vec![e.clone()],
+            ..Document::new()
+        };
+        loc::escape_document(&mut d);
+        d.entries.pop().unwrap()
+    };
+    let text = match n.entry() {
+        None => {
+            let mut d = doc.clone();
+            d.bom = false;
+            loc::escape_document(&mut d);
+            loc::write_document(&d)
+        }
+        Some(e) if n.as_value => loc::block_to_string(doc, &escaped(e)),
+        Some(e) => loc::entry_to_string(doc, &escaped(e)),
+    };
+    text.replace("\r\n", "\n")
 }
 
 /// Like [`to_pdx`], but strings and scalar entries are written as their bare
@@ -68,7 +99,7 @@ fn node_json(n: &Node, with_location: bool) -> Json {
     let path = n.doc.path.as_deref();
     let opts = ToJsonOptions {
         trivia: false,
-        source: with_location.then_some(n.doc.source.as_str()),
+        lines: with_location.then(|| n.doc.lines()),
         path,
     };
     let Some(e) = n.entry() else {

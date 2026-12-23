@@ -7,11 +7,13 @@
 
 mod eval;
 mod lexer;
+mod loc_table;
 pub mod output;
 mod parser;
 pub mod value;
 
 pub use eval::{Env, RunError};
+pub use loc_table::LocTable;
 pub use value::{Doc, Node, Val};
 
 use std::fmt;
@@ -81,11 +83,19 @@ impl Query {
 }
 
 /// Wraps a parsed file as a query input.
+///
+/// In localisation files, the texts are what the game shows: `\"` becomes
+/// `"`.
 pub fn input_of(parsed: crate::Parsed, path: Option<String>) -> Val {
+    let mut document = parsed.document;
+    if document.format == crate::cst::Format::Localisation {
+        crate::loc::unescape_document(&mut document);
+    }
     Val::Node(Node::root(Rc::new(Doc {
-        document: parsed.document,
+        document,
         source: parsed.source,
         path,
+        lines: Default::default(),
     })))
 }
 

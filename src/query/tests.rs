@@ -219,3 +219,24 @@ fn builtin_table_matches_call() {
         }
     }
 }
+
+/// Every `("name", n)` arm of `call` must be in the parser's table, or the
+/// parser would reject a function that exists.
+#[test]
+fn call_arms_are_in_builtin_table() {
+    let src = include_str!("eval.rs");
+    let body = src.split("fn call(").nth(1).unwrap();
+    let body = body.split("\nfn ").next().unwrap();
+    for arm in body.split("(\"").skip(1) {
+        let Some((name, rest)) = arm.split_once("\", ") else {
+            continue;
+        };
+        let Some(arity) = rest.split(')').next().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        assert!(
+            eval::BUILTINS.contains(&(name, arity)),
+            "{name}/{arity} is handled by call but missing from BUILTINS"
+        );
+    }
+}

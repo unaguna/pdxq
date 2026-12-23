@@ -1,6 +1,7 @@
 //! Values that flow through a query.
 
-use crate::cst::{Block, Document, Entry, Value};
+use crate::cst::{Block, Document, Entry, LineIndex, Value};
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -12,6 +13,14 @@ pub struct Doc {
     pub source: String,
     /// File name (`None` for stdin).
     pub path: Option<String>,
+    /// Built from `source` the first time a line number is needed.
+    pub lines: OnceCell<LineIndex>,
+}
+
+impl Doc {
+    pub fn lines(&self) -> &LineIndex {
+        self.lines.get_or_init(|| LineIndex::new(&self.source))
+    }
 }
 
 /// A reference to the whole file (empty path) or to one entry in it.
@@ -82,7 +91,7 @@ impl Node {
 
     pub fn line(&self) -> Option<usize> {
         let e = self.entry()?;
-        Some(crate::cst::line_col(&self.doc.source, e.offset).0)
+        Some(self.doc.lines().line(e.offset))
     }
 
     /// The text of a scalar entry.
