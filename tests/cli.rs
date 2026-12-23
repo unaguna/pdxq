@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::MAIN_SEPARATOR_STR as SEP;
 use std::process::{Command, Stdio};
 
 fn pdxq(args: &[&str], stdin: &[u8]) -> (Vec<u8>, String, bool) {
@@ -299,10 +300,13 @@ fn query_localisation() {
         &["--with-location", "-r", "..GER_army_reform", LOC_DIR],
         b"",
     );
+    // Files found in a directory are joined with the platform's separator.
     assert_eq!(
         out,
-        "tests/fixtures/localisation/GER - Germany l_japanese.yml:3: 陸軍改革\n\
-         tests/fixtures/localisation/focus_l_english.yml:3: Army Reform\n"
+        format!(
+            "{LOC_DIR}{SEP}GER - Germany l_japanese.yml:3: 陸軍改革\n\
+             {LOC_DIR}{SEP}focus_l_english.yml:3: Army Reform\n"
+        )
     );
     assert_eq!(err, "");
 
@@ -354,7 +358,7 @@ fn loc_function() {
     );
     assert_eq!(
         out,
-        "tests/fixtures/loc_table/a_l_english.yml:2: A: \"first A\"\n"
+        format!("{dir}{SEP}a_l_english.yml:2: A: \"first A\"\n")
     );
 
     let (out, _, _) = code(

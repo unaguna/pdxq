@@ -119,6 +119,18 @@ const EXIT_RUNTIME: u8 = 5;
 const EXTENSIONS: &[&str] = &["txt", "gui", "gfx", "mod", "asset"];
 
 fn main() -> ExitCode {
+    // Windows gives the main thread only 1 MiB of stack, which deeply nested
+    // (up to `MAX_DEPTH`) blocks overflow.  Run on a thread with a bigger one.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(real_main)
+        .expect("failed to start the main thread")
+        .join()
+        // A panic has already been reported; exit as an unwound main would.
+        .unwrap_or(ExitCode::from(101))
+}
+
+fn real_main() -> ExitCode {
     let mut cli = Cli::parse();
     let result = if cli.to_json || cli.from_json {
         if let Some(f) = cli.filter.take() {
