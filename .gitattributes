@@ -1,0 +1,6 @@
+# Check out text files with LF on every OS, so that Windows checkouts
+# (core.autocrlf=true) don't turn string literals and fixtures into CRLF.
+* text=auto eol=lf
+
+# Test fixtures are compared byte for byte (sample.txt is CRLF on purpose).
+tests/fixtures/** -text
