@@ -185,6 +185,13 @@ fn query_from_file() {
 }
 
 #[test]
+fn unknown_function_fails_before_reading_files() {
+    let (out, err, c) = code(&["-r", "foo", SAMPLE, SAMPLE], b"");
+    assert_eq!((out.as_str(), c), ("", 3));
+    assert_eq!(err.matches("foo/0 is not defined").count(), 1, "{err}");
+}
+
+#[test]
 fn windows_1252_is_decoded_and_restored() {
     // Š “ ” in Windows-1252, plus all bytes 0x80-0xFF (including the five
     // that Windows-1252 leaves undefined).

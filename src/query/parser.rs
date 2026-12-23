@@ -1,6 +1,7 @@
 //! Parser for the query language (a subset of jq with PDX-specific paths).
 
 use super::QueryError;
+use super::eval::BUILTINS;
 use super::lexer::{StrPart, Tok, tokenize};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -393,6 +394,7 @@ impl Parser {
                             self.expect_op(";")?;
                         }
                     }
+                    check_call(&id, args.len(), start)?;
                     Ast::Call(id, args)
                 }
             },
@@ -424,6 +426,23 @@ impl Parser {
         self.expect_kw("end")?;
         Ok(Ast::If(branches, otherwise))
     }
+}
+
+/// Rejects a call to a function that does not exist, as jq does at compile time.
+fn check_call(name: &str, arity: usize, pos: usize) -> Result<(), QueryError> {
+    if BUILTINS.contains(&(name, arity)) {
+        return Ok(());
+    }
+    let others: Vec<String> = BUILTINS
+        .iter()
+        .filter(|(n, _)| *n == name)
+        .map(|(n, a)| format!("{n}/{a}"))
+        .collect();
+    let mut msg = format!("{name}/{arity} is not defined");
+    if !others.is_empty() {
+        msg.push_str(&format!(" (did you mean {}?)", others.join(" or ")));
+    }
+    Err(QueryError::at(pos, msg))
 }
 
 fn pipe(a: Ast, b2: Ast) -> Ast {
@@ -556,5 +575,22 @@ mod tests {
         assert_eq!(parse(".a )").unwrap_err().pos, Some(3));
         assert!(parse("(.a").is_err());
         assert!(parse("{a: 1}").is_err());
+    }
+
+    #[test]
+    fn unknown_functions() {
+        let e = parse(".a | foo").unwrap_err();
+        assert_eq!(e.message, "foo/0 is not defined");
+        assert_eq!(e.pos, Some(5));
+        // Also inside branches that would never run.
+        assert!(parse("if true then . else fooo end").is_err());
+        assert!(parse("\"\\(bar(1))\"").is_err());
+        let e = parse("select(.a; .b)").unwrap_err();
+        assert_eq!(
+            e.message,
+            "select/2 is not defined (did you mean select/1?)"
+        );
+        assert_eq!(e.pos, Some(0));
+        assert!(parse("first, first(.a), range(1; 2)").is_ok());
     }
 }

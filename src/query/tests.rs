@@ -178,7 +178,6 @@ fn runtime_errors() {
     assert!(run_err("..date | value | .x").contains("cannot get .x"));
     assert!(run_err("1 | .x").contains("cannot get .x"));
     assert!(run_err("..id | .[]").contains("cannot iterate"));
-    assert!(run_err("nosuch").contains("nosuch/0 is not defined"));
     assert!(run_err("..focus[0].id * 2").contains("cannot multiply"));
 }
 
@@ -189,4 +188,55 @@ fn syntax_error_rendering() {
         e.render(".a |"),
         "unexpected end of query\n    .a |\n        ^"
     );
+}
+
+#[test]
+fn unknown_function_is_a_parse_error() {
+    let e = Query::parse("..focus | if false then nosuch else . end").unwrap_err();
+    assert_eq!(e.message, "nosuch/0 is not defined");
+    assert_eq!(e.pos, Some(24));
+}
+
+/// Every pair in the parser's table must be handled by `call`.
+#[test]
+fn builtin_table_matches_call() {
+    let parsed = crate::parse_str(SRC).unwrap();
+    let input = input_of(parsed, None);
+    for &(name, arity) in eval::BUILTINS {
+        let args = vec![". "; arity].join("; ");
+        let q = if arity == 0 {
+            name.to_string()
+        } else {
+            format!("{name}({args})")
+        };
+        let q = Query::parse(&q).unwrap();
+        if let Err(e) = q.run(&input, &Env::default()) {
+            assert!(
+                !e.message().contains("is not defined"),
+                "{name}/{arity}: {}",
+                e.message()
+            );
+        }
+    }
+}
+
+/// Every `("name", n)` arm of `call` must be in the parser's table, or the
+/// parser would reject a function that exists.
+#[test]
+fn call_arms_are_in_builtin_table() {
+    let src = include_str!("eval.rs");
+    let body = src.split("fn call(").nth(1).unwrap();
+    let body = body.split("\nfn ").next().unwrap();
+    for arm in body.split("(\"").skip(1) {
+        let Some((name, rest)) = arm.split_once("\", ") else {
+            continue;
+        };
+        let Some(arity) = rest.split(')').next().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        assert!(
+            eval::BUILTINS.contains(&(name, arity)),
+            "{name}/{arity} is handled by call but missing from BUILTINS"
+        );
+    }
 }

@@ -469,6 +469,82 @@ fn keyed(items: Vec<Val>, f: &Ast, env: &Env) -> R<Vec<(Val, Val)>> {
         .collect()
 }
 
+/// Built-in functions as `(name, arity)`: every pair that `call` handles.
+/// The parser rejects calls to anything else.
+pub(super) const BUILTINS: &[(&str, usize)] = &[
+    ("empty", 0),
+    ("null", 0),
+    ("true", 0),
+    ("false", 0),
+    ("yes", 0),
+    ("no", 0),
+    ("not", 0),
+    ("error", 0),
+    ("error", 1),
+    ("select", 1),
+    ("recurse", 0),
+    ("values", 0),
+    ("type", 0),
+    ("length", 0),
+    ("first", 0),
+    ("last", 0),
+    ("first", 1),
+    ("last", 1),
+    ("count", 1),
+    ("isempty", 1),
+    ("limit", 2),
+    ("nth", 2),
+    ("range", 1),
+    ("range", 2),
+    ("map", 1),
+    ("any", 0),
+    ("all", 0),
+    ("any", 1),
+    ("all", 1),
+    ("add", 0),
+    ("sort", 0),
+    ("unique", 0),
+    ("min", 0),
+    ("max", 0),
+    ("sort_by", 1),
+    ("unique_by", 1),
+    ("group_by", 1),
+    ("min_by", 1),
+    ("max_by", 1),
+    ("tostring", 0),
+    ("tonumber", 0),
+    ("ascii_downcase", 0),
+    ("ascii_upcase", 0),
+    ("floor", 0),
+    ("ceil", 0),
+    ("round", 0),
+    ("abs", 0),
+    ("startswith", 1),
+    ("endswith", 1),
+    ("ltrimstr", 1),
+    ("rtrimstr", 1),
+    ("contains", 1),
+    ("split", 1),
+    ("join", 1),
+    ("test", 1),
+    ("test", 2),
+    ("has", 1),
+    ("keys", 0),
+    ("key", 0),
+    ("op", 0),
+    ("value", 0),
+    ("quoted", 0),
+    ("tag", 0),
+    ("line", 0),
+    ("file", 0),
+    ("input_filename", 0),
+    ("parent", 0),
+    ("isblock", 0),
+    ("isscalar", 0),
+    ("version", 0),
+    ("loc", 0),
+];
+
 fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
     let arity = args.len();
     let a0 = || &args[0];
@@ -706,12 +782,8 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         | ("parent", 0)
         | ("isblock", 0)
         | ("isscalar", 0) => node_fn(name, input),
-        _ => {
-            if let Some(v) = env.get(name).filter(|_| arity == 0) {
-                return one(v.clone());
-            }
-            err(format!("{name}/{arity} is not defined"))
-        }
+        // The parser only lets through calls listed in `BUILTINS`.
+        _ => err(format!("{name}/{arity} is not defined")),
     }
 }
 
