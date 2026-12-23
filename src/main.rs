@@ -161,7 +161,7 @@ fn collect_inputs(files: &[PathBuf], loc: bool) -> io::Result<Vec<Option<PathBuf
             out.push(None);
         } else if f.is_dir() {
             let mut found = Vec::new();
-            walk(f, loc, &mut found)?;
+            walk(f, loc, &mut Vec::new(), &mut found)?;
             found.sort();
             out.extend(found.into_iter().map(Some));
         } else {
@@ -171,11 +171,30 @@ fn collect_inputs(files: &[PathBuf], loc: bool) -> io::Result<Vec<Option<PathBuf
     Ok(out)
 }
 
-fn walk(dir: &Path, loc: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
+/// Collects the script files (and, with `loc`, localisation files) under
+/// `dir`.  `ancestors` holds the canonical
+/// paths of the directories being walked, so that a symbolic link back to one
+/// of them is reported and skipped instead of being followed forever.
+fn walk(
+    dir: &Path,
+    loc: bool,
+    ancestors: &mut Vec<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let canonical = std::fs::canonicalize(dir)?;
+    if ancestors.contains(&canonical) {
+        eprintln!(
+            "pdxq: {}: warning: skipping a directory loop (symbolic link to {})",
+            dir.display(),
+            canonical.display()
+        );
+        return Ok(());
+    }
+    ancestors.push(canonical);
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            walk(&path, loc, out)?;
+            walk(&path, loc, ancestors, out)?;
         } else if path
             .extension()
             .and_then(|e| e.to_str())
@@ -185,6 +204,7 @@ fn walk(dir: &Path, loc: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
             out.push(path);
         }
     }
+    ancestors.pop();
     Ok(())
 }
 

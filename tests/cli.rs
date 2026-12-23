@@ -61,6 +61,30 @@ fn parse_error_is_reported() {
 }
 
 #[test]
+fn deep_nesting_is_a_parse_error() {
+    let deep = "a = {".repeat(100_000);
+    let (_, err, ok) = pdxq(&["--to-json", "-"], deep.as_bytes());
+    assert!(!ok);
+    assert!(err.contains("nested more than"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_loop_is_skipped() {
+    let dir = std::env::temp_dir().join(format!("pdxq-loop-{}", std::process::id()));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("x.txt"), "a = 1\n").unwrap();
+    let _ = std::fs::remove_file(sub.join("back"));
+    std::os::unix::fs::symlink("..", sub.join("back")).unwrap();
+    let (out, err, ok) = pdxq(&["-r", ".a", dir.to_str().unwrap()], b"");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(ok, "{err}");
+    assert_eq!(out, b"1\n");
+    assert!(err.contains("directory loop"), "{err}");
+}
+
+#[test]
 fn no_mode_is_an_error() {
     let (_, _, ok) = pdxq(&[], b"");
     assert!(!ok);

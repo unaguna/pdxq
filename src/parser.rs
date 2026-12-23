@@ -98,6 +98,7 @@ pub fn parse_str(text: &str) -> Result<Parsed, ParseError> {
         src: text,
         pos: 0,
         warnings: Vec::new(),
+        depth: 0,
     };
     let (entries, end, _) = p.parse_entries(true)?;
     let document = Document {
@@ -197,10 +198,20 @@ fn op_at(s: &[u8]) -> Option<(Operator, usize)> {
     }
 }
 
+/// The deepest block nesting the parser accepts.
+///
+/// The parser, the writer, the JSON conversion and the query evaluator all
+/// recurse once per level, so an unbounded depth would overflow the stack and
+/// abort the process.  Real game files stay far below this (the vanilla HOI4
+/// files nest a few dozen levels at most).
+pub const MAX_DEPTH: usize = 1000;
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
     warnings: Vec<Warning>,
+    /// The number of blocks currently open.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -428,8 +439,16 @@ impl<'a> Parser<'a> {
     /// Parses `{ ... }`; `self.pos` must be at the `{`.
     fn block(&mut self, open_at: usize) -> Result<Value, ParseError> {
         debug_assert_eq!(self.bytes()[self.pos], b'{');
+        if self.depth >= MAX_DEPTH {
+            return self.error(
+                open_at,
+                format!("blocks are nested more than {MAX_DEPTH} levels deep"),
+            );
+        }
+        self.depth += 1;
         self.pos += 1;
         let (entries, close, closed) = self.parse_entries(false)?;
+        self.depth -= 1;
         if !closed {
             self.warn(open_at, "'{' is not closed before the end of the file");
         }
@@ -517,6 +536,26 @@ mod tests {
         assert!(parse_str("a = ").is_err());
         assert!(parse_str("= b").is_err());
         assert!(parse_str("a = \"x").is_err());
+    }
+
+    #[test]
+    fn nesting_limit() {
+        let ok = format!("{}{}", "a={".repeat(MAX_DEPTH), "}".repeat(MAX_DEPTH));
+        let too_deep = format!("{}{}", "{".repeat(MAX_DEPTH + 1), "}".repeat(MAX_DEPTH + 1));
+        let unclosed = "a={".repeat(100_000);
+        // Parsing at the limit needs more stack than the default test thread has.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                assert!(parse_str(&ok).is_ok());
+                let e = parse_str(&too_deep).unwrap_err();
+                assert_eq!((e.line, e.column), (1, MAX_DEPTH + 1));
+                assert!(e.message.contains("nested"), "{e}");
+                assert!(parse_str(&unclosed).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
