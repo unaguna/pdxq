@@ -1,5 +1,6 @@
 //! Evaluator: runs a parsed query on a value and collects the outputs.
 
+use super::loc_table::LocTable;
 use super::parser::{Ast, BinOp, InterpPart};
 use super::value::{Atom, Node, Val, compare, equal, fmt_num, total_order};
 use std::cmp::Ordering;
@@ -26,17 +27,35 @@ impl RunError {
 type R<T> = Result<T, RunError>;
 type Outs = R<Vec<Val>>;
 
-/// Variables: a persistent linked list, so closures can share it.
+/// Variables, and the localisation table for `loc`.
 #[derive(Clone, Default)]
-pub struct Env(Option<Rc<(String, Val, Env)>>);
+pub struct Env {
+    vars: Vars,
+    loc: Option<Rc<LocTable>>,
+}
+
+/// A persistent linked list, so closures can share it.
+#[derive(Clone, Default)]
+struct Vars(Option<Rc<(String, Val, Vars)>>);
 
 impl Env {
     pub fn bind(&self, name: &str, v: Val) -> Env {
-        Env(Some(Rc::new((name.to_string(), v, self.clone()))))
+        Env {
+            vars: Vars(Some(Rc::new((name.to_string(), v, self.vars.clone())))),
+            loc: self.loc.clone(),
+        }
+    }
+
+    /// Sets the table that `loc` looks texts up in.
+    pub fn with_loc(&self, table: LocTable) -> Env {
+        Env {
+            vars: self.vars.clone(),
+            loc: Some(Rc::new(table)),
+        }
     }
 
     fn get(&self, name: &str) -> Option<&Val> {
-        let mut cur = self;
+        let mut cur = &self.vars;
         while let Some(rc) = &cur.0 {
             if rc.0 == name {
                 return Some(&rc.1);
@@ -450,6 +469,82 @@ fn keyed(items: Vec<Val>, f: &Ast, env: &Env) -> R<Vec<(Val, Val)>> {
         .collect()
 }
 
+/// Built-in functions as `(name, arity)`: every pair that `call` handles.
+/// The parser rejects calls to anything else.
+pub(super) const BUILTINS: &[(&str, usize)] = &[
+    ("empty", 0),
+    ("null", 0),
+    ("true", 0),
+    ("false", 0),
+    ("yes", 0),
+    ("no", 0),
+    ("not", 0),
+    ("error", 0),
+    ("error", 1),
+    ("select", 1),
+    ("recurse", 0),
+    ("values", 0),
+    ("type", 0),
+    ("length", 0),
+    ("first", 0),
+    ("last", 0),
+    ("first", 1),
+    ("last", 1),
+    ("count", 1),
+    ("isempty", 1),
+    ("limit", 2),
+    ("nth", 2),
+    ("range", 1),
+    ("range", 2),
+    ("map", 1),
+    ("any", 0),
+    ("all", 0),
+    ("any", 1),
+    ("all", 1),
+    ("add", 0),
+    ("sort", 0),
+    ("unique", 0),
+    ("min", 0),
+    ("max", 0),
+    ("sort_by", 1),
+    ("unique_by", 1),
+    ("group_by", 1),
+    ("min_by", 1),
+    ("max_by", 1),
+    ("tostring", 0),
+    ("tonumber", 0),
+    ("ascii_downcase", 0),
+    ("ascii_upcase", 0),
+    ("floor", 0),
+    ("ceil", 0),
+    ("round", 0),
+    ("abs", 0),
+    ("startswith", 1),
+    ("endswith", 1),
+    ("ltrimstr", 1),
+    ("rtrimstr", 1),
+    ("contains", 1),
+    ("split", 1),
+    ("join", 1),
+    ("test", 1),
+    ("test", 2),
+    ("has", 1),
+    ("keys", 0),
+    ("key", 0),
+    ("op", 0),
+    ("value", 0),
+    ("quoted", 0),
+    ("tag", 0),
+    ("line", 0),
+    ("file", 0),
+    ("input_filename", 0),
+    ("parent", 0),
+    ("isblock", 0),
+    ("isscalar", 0),
+    ("version", 0),
+    ("loc", 0),
+];
+
 fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
     let arity = args.len();
     let a0 = || &args[0];
@@ -654,6 +749,18 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         | ("test", 1)
         | ("test", 2)
         | ("has", 1) => cartesian(args, input, env, &mut |v| str_fn(name, input, v)),
+        ("loc", 0) => {
+            let Some(table) = &env.loc else {
+                return err("loc: no localisation loaded; use --loc DIR");
+            };
+            let key = match input.atom() {
+                Atom::Null => return one(Val::Null),
+                Atom::Str(s) => s.to_string(),
+                Atom::Num(_) => to_text(input),
+                _ => return err(format!("loc: expected a key, got {}", desc(input))),
+            };
+            one(table.get(&key).map_or(Val::Null, |n| Val::Node(n.clone())))
+        }
         ("keys", 0) => match input {
             Val::Node(n) if n.children().is_some() => one(arr(n
                 .children()
@@ -668,18 +775,15 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         | ("value", 0)
         | ("quoted", 0)
         | ("tag", 0)
+        | ("version", 0)
         | ("line", 0)
         | ("file", 0)
         | ("input_filename", 0)
         | ("parent", 0)
         | ("isblock", 0)
         | ("isscalar", 0) => node_fn(name, input),
-        _ => {
-            if let Some(v) = env.get(name).filter(|_| arity == 0) {
-                return one(v.clone());
-            }
-            err(format!("{name}/{arity} is not defined"))
-        }
+        // The parser only lets through calls listed in `BUILTINS`.
+        _ => err(format!("{name}/{arity} is not defined")),
     }
 }
 
@@ -761,6 +865,10 @@ fn node_fn(name: &str, input: &Val) -> Outs {
             },
             _ => input.clone(),
         },
+        "version" => entry
+            .and_then(|e| e.key.as_ref())
+            .and_then(|k| k.version.as_deref())
+            .map_or(Val::Null, Val::str),
         "quoted" => Val::Bool(node.and_then(Node::scalar).is_some_and(|s| s.quoted)),
         "tag" => match node.and_then(Node::entry).map(|e| &e.value) {
             Some(crate::cst::Value::Tagged { tag, .. }) => Val::str(tag.as_str()),

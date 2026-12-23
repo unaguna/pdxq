@@ -1,6 +1,6 @@
 //! Checks the round trips on every script file under the given directories:
 //!
-//! 1. text -> CST -> text is byte for byte identical;
+//! 1. text -> CST -> text is byte for byte identical (also for localisation);
 //! 2. text -> JSON (with trivia) -> text is byte for byte identical;
 //! 3. text -> JSON (without trivia) -> text -> JSON gives the same JSON.
 //!
@@ -17,7 +17,8 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         } else if matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("txt" | "gui" | "gfx" | "mod" | "asset")
-        ) {
+        ) || pdxq::loc::is_localisation_file_name(&path)
+        {
             out.push(path);
         }
     }
@@ -37,7 +38,7 @@ fn main() {
     let (mut ok, mut parse_errors, mut failures, mut warned) = (0, 0, 0, 0);
     for f in &files {
         let bytes = std::fs::read(f).unwrap();
-        let parsed = match pdxq::parse_bytes(&bytes) {
+        let parsed = match pdxq::parse_file(&bytes, Some(f)) {
             Ok(p) => p,
             Err(e) => {
                 println!("PARSE ERROR {}:{e}", f.display());
@@ -55,8 +56,13 @@ fn main() {
             println!("FAIL ({what}) {}", f.display());
             failures += 1;
         };
-        if pdxq::write_bytes(&parsed.document) != bytes {
+        if pdxq::write_bytes(&parsed.document).as_ref() != Ok(&bytes) {
             fail("cst");
+            continue;
+        }
+        if parsed.document.format == pdxq::cst::Format::Localisation {
+            // Localisation cannot be converted to JSON yet.
+            ok += 1;
             continue;
         }
         let full = to_json(
@@ -68,7 +74,7 @@ fn main() {
         );
         let full: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
-        if pdxq::write_bytes(&from_json(&full).unwrap()) != bytes {
+        if pdxq::write_bytes(&from_json(&full).unwrap()).as_ref() != Ok(&bytes) {
             fail("json");
             continue;
         }

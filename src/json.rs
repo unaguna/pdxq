@@ -29,8 +29,8 @@ use serde_json::{Map, Value as Json};
 pub struct ToJsonOptions<'a> {
     /// Keep comments and layout (needed for a lossless round trip).
     pub trivia: bool,
-    /// Source text, to add a `line` field to every entry.
-    pub source: Option<&'a str>,
+    /// Line index of the source text, to add a `line` field to every entry.
+    pub lines: Option<&'a crate::cst::LineIndex>,
     /// Path to record in the document.
     pub path: Option<&'a str>,
 }
@@ -48,8 +48,8 @@ pub fn to_json(doc: &Document, opts: &ToJsonOptions) -> Json {
     if doc.bom {
         m.insert("bom".into(), true.into());
     }
-    if doc.encoding == Encoding::Latin1 {
-        m.insert("encoding".into(), "latin1".into());
+    if doc.encoding != Encoding::Utf8 {
+        m.insert("encoding".into(), doc.encoding.name().into());
     }
     m.insert("newline".into(), doc.newline.clone().into());
     m.insert("indent".into(), doc.indent.clone().into());
@@ -114,6 +114,9 @@ impl ToJson<'_> {
         if let Some(k) = &e.key {
             m.insert("key".into(), k.scalar.text.clone().into());
             m.insert("op".into(), k.op.as_str().into());
+            if let Some(v) = &k.version {
+                m.insert("version".into(), v.clone().into());
+            }
             put("after_key", &k.after_key, self.layout.after_key());
             put(
                 "after_op",
@@ -159,9 +162,8 @@ impl ToJson<'_> {
                 m.insert("unclosed".into(), true.into());
             }
         }
-        if let Some(src) = self.opts.source {
-            let (line, _) = crate::cst::line_col(src, e.offset);
-            m.insert("line".into(), line.into());
+        if let Some(lines) = self.opts.lines {
+            m.insert("line".into(), lines.line(e.offset).into());
         }
         Json::Object(m)
     }
@@ -287,6 +289,7 @@ pub fn from_json(v: &Json) -> R<Document> {
     doc.bom = opt_bool(m, "bom", "$")?;
     doc.encoding = match opt_str(m, "encoding", "$")?.as_deref() {
         None | Some("utf-8" | "utf8") => Encoding::Utf8,
+        Some("windows-1252" | "cp1252") => Encoding::Windows1252,
         Some("latin1") => Encoding::Latin1,
         Some(other) => return err("$.encoding", format!("unknown encoding \"{other}\"")),
     };
@@ -387,6 +390,7 @@ fn entry(v: &Json, path: &str, top_level: bool) -> R<Entry> {
                 } else {
                     opt_str(trivia, "after_op", &tpath)?
                 },
+                version: None,
             })
         }
     };

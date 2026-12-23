@@ -207,3 +207,177 @@ fn query_from_file() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn unknown_function_fails_before_reading_files() {
+    let (out, err, c) = code(&["-r", "foo", SAMPLE, SAMPLE], b"");
+    assert_eq!((out.as_str(), c), ("", 3));
+    assert_eq!(err.matches("foo/0 is not defined").count(), 1, "{err}");
+}
+
+#[test]
+fn windows_1252_is_decoded_and_restored() {
+    // Š “ ” in Windows-1252, plus all bytes 0x80-0xFF (including the five
+    // that Windows-1252 leaves undefined).
+    let mut input = b"name = \"Fran\x8aois \x93q\x94\"\nall = \"".to_vec();
+    input.extend((0x80..=0xFF).filter(|&b| b != b'"'));
+    input.extend_from_slice(b"\"\n");
+
+    let (out, err, ok) = pdxq(&["-r", ".name", "-"], &input);
+    assert!(ok, "{err}");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Fran\u{160}ois \u{201c}q\u{201d}\n"
+    );
+    assert!(err.contains("Windows-1252"), "{err}");
+
+    let (out, _, ok) = pdxq(&["-q", "-e", ".name == \"FranŠois “q”\"", "-"], &input);
+    assert!(ok);
+    assert_eq!(out, b"true\n");
+
+    let (json, err, ok) = pdxq(&["--to-json", "-c", "-"], &input);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(v["encoding"], "windows-1252");
+    let (back, err, ok) = pdxq(&["--from-json"], &json);
+    assert!(ok, "{err}");
+    assert_eq!(back, input);
+}
+
+#[test]
+fn windows_1252_unrepresentable_character_is_an_error() {
+    let json = br#"{"encoding": "windows-1252", "entries": [{"key": "a", "op": "=", "value": "x"}, {"key": "b", "op": "=", "value": "\u4e2d", "quoted": true}]}"#;
+    let (out, err, ok) = pdxq(&["--from-json"], json);
+    assert!(!ok);
+    assert!(out.is_empty());
+    assert!(err.contains("<stdin>:2:6:"), "{err}");
+    assert!(err.contains("U+4E2D"), "{err}");
+
+    // Switching the encoding to UTF-8 writes it.
+    let json = String::from_utf8(json.to_vec())
+        .unwrap()
+        .replace("windows-1252", "utf-8");
+    let (out, err, ok) = pdxq(&["--from-json"], json.as_bytes());
+    assert!(ok, "{err}");
+    assert_eq!(String::from_utf8(out).unwrap(), "a = x\nb = \"中\"\n");
+}
+
+#[test]
+fn legacy_latin1_json_writes_the_same_bytes() {
+    // JSON made by older versions mapped each byte to the same code point.
+    let json = br#"{"encoding": "latin1", "entries": [{"key": "a", "op": "=", "value": "\u008a\u00e9", "quoted": true}], "end": "\n"}"#;
+    let (out, err, ok) = pdxq(&["--from-json"], json);
+    assert!(ok, "{err}");
+    assert_eq!(out, b"a = \"\x8a\xe9\"\n");
+}
+
+const LOC_DIR: &str = "tests/fixtures/localisation";
+const LOC: &str = "tests/fixtures/localisation/focus_l_english.yml";
+
+#[test]
+fn query_localisation() {
+    let (out, err, c) = code(&["-r", ".l_english.GER_army_reform", LOC], b"");
+    assert_eq!((out.as_str(), c), ("Army Reform\n", 0), "{err}");
+
+    // `\"` and unescaped inner quotes both mean `"`; `\n` is kept as written.
+    let (out, _, _) = code(&["-r", ".l_english.GER_quote", LOC], b"");
+    assert_eq!(out, "§Y\"Expert\"§! and \"Lineage\"\n");
+    let (out, _, _) = code(&["-r", ".l_english.GER_army_reform_desc", LOC], b"");
+    assert_eq!(out, "Rebuild the §YReichswehr§!.\\nNow.\n");
+
+    // Entries are printed in the localisation syntax.
+    let (out, _, _) = code(&[".l_english.GER_quote", LOC], b"");
+    assert_eq!(
+        out,
+        "GER_quote: \"§Y\\\"Expert\\\"§! and \\\"Lineage\\\"\" # both forms\n"
+    );
+    let (out, _, _) = code(&["-r", ".l_english[] | version", LOC], b"");
+    assert_eq!(out, "0\n0\nnull\n");
+
+    // Directories: only `*l_<language>.yml`, YAML-style indentation and all.
+    let (out, err, _) = code(
+        &["--with-location", "-r", "..GER_army_reform", LOC_DIR],
+        b"",
+    );
+    assert_eq!(
+        out,
+        "tests/fixtures/localisation/GER - Germany l_japanese.yml:3: 陸軍改革\n\
+         tests/fixtures/localisation/focus_l_english.yml:3: Army Reform\n"
+    );
+    assert_eq!(err, "");
+
+    // stdin is recognised by its language header.
+    let (out, _, _) = code(&["-r", ".l_german.A"], b"l_german:\n  A: \"x\"\n");
+    assert_eq!(out, "x\n");
+
+    // The whole file is printed back as it was, apart from the BOM.
+    let (out, _, _) = code(&["."], b"l_english:\n A:0 \"x\" # c\n\n B: \"y\"\n");
+    assert_eq!(out, "l_english:\n A:0 \"x\" # c\n\n B: \"y\"\n");
+}
+
+#[test]
+fn to_json_rejects_localisation() {
+    let (_, err, c) = code(&["--to-json", LOC], b"");
+    assert_eq!(c, 1);
+    assert!(err.contains("cannot be converted to JSON"), "{err}");
+}
+
+const SCRIPT: &[u8] = b"focus = { id = A } focus = { id = B } focus = { id = C }";
+
+#[test]
+fn loc_function() {
+    let dir = "tests/fixtures/loc_table";
+    // The first definition wins, except that `replace/` comes first.
+    let (out, err, c) = code(
+        &["--loc", dir, "-r", r#"..focus | "\(.id)\t\(.id | loc)""#],
+        SCRIPT,
+    );
+    assert_eq!(
+        (out.as_str(), c),
+        ("A\tfirst A\nB\treplaced B\nC\tnull\n", 0),
+        "{err}"
+    );
+    assert!(
+        err.contains("2 texts have a key that was already defined"),
+        "{err}"
+    );
+
+    let (out, _, _) = code(
+        &["-q", "--loc", dir, "-r", "..focus.id | select(loc == null)"],
+        SCRIPT,
+    );
+    assert_eq!(out, "C\n");
+
+    let (out, _, _) = code(
+        &["-q", "--loc", dir, "--with-location", ".focus[0].id | loc"],
+        SCRIPT,
+    );
+    assert_eq!(
+        out,
+        "tests/fixtures/loc_table/a_l_english.yml:2: A: \"first A\"\n"
+    );
+
+    let (out, _, _) = code(
+        &["--loc", dir, "--lang", "german", "-r", ".focus[0].id | loc"],
+        SCRIPT,
+    );
+    assert_eq!(out, "deutsch\n");
+
+    // A file can be given directly, and strings work as keys.
+    let (out, _, _) = code(
+        &[
+            "-q",
+            "--loc",
+            "tests/fixtures/loc_table/b_l_english.yml",
+            "-n",
+            "-r",
+            r#""A" | loc"#,
+        ],
+        b"",
+    );
+    assert_eq!(out, "second A\n");
+
+    let (_, err, c) = code(&["-n", r#""A" | loc"#], b"");
+    assert_eq!(c, 5);
+    assert!(err.contains("--loc"), "{err}");
+}

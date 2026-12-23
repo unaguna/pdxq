@@ -4,7 +4,7 @@
 //! reproduced byte for byte.  Trivia that is `None` gets the default layout
 //! described by [`Layout`].
 
-use crate::cst::{Block, Document, Encoding, Entry, Value};
+use crate::cst::{Block, Document, Encoding, Entry, Format, Value};
 use crate::parser::{bare_len, is_delim};
 
 /// Where an entry sits, which decides its default layout.
@@ -74,6 +74,9 @@ impl Layout<'_> {
 
 /// Writes a document to text (without encoding it to bytes).
 pub fn write_document(doc: &Document) -> String {
+    if doc.format == Format::Localisation {
+        return crate::loc::write_document(doc);
+    }
     let mut w = Writer {
         out: String::new(),
         layout: Layout::of(doc),
@@ -97,31 +100,76 @@ pub fn write_document(doc: &Document) -> String {
     w.out
 }
 
+/// A character that the document's encoding cannot represent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeError {
+    pub ch: char,
+    pub encoding: Encoding,
+    /// 1-based position of the character in the written text.
+    pub line: usize,
+    pub column: usize,
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}: {:?} (U+{:04X}) cannot be written in {}; \
+             set \"encoding\" to \"utf-8\" to write the file as UTF-8",
+            self.line,
+            self.column,
+            self.ch,
+            self.ch as u32,
+            self.encoding.name()
+        )
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
 /// Writes a document to bytes, restoring the original encoding.
-pub fn write_bytes(doc: &Document) -> Vec<u8> {
+///
+/// Fails if the document contains a character that its encoding cannot
+/// represent, such as `中` in a Windows-1252 file.
+pub fn write_bytes(doc: &Document) -> Result<Vec<u8>, EncodeError> {
     let text = write_document(doc);
-    match doc.encoding {
-        Encoding::Utf8 => text.into_bytes(),
-        Encoding::Latin1 => {
-            let mut out = Vec::with_capacity(text.len());
-            let mut chars = text.chars();
-            if doc.bom {
-                out.extend_from_slice(b"\xEF\xBB\xBF");
-                chars.next();
+    if doc.encoding == Encoding::Utf8 {
+        return Ok(text.into_bytes());
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let body = match text.strip_prefix('\u{feff}') {
+        Some(rest) if doc.bom => {
+            out.extend_from_slice(b"\xEF\xBB\xBF");
+            rest
+        }
+        _ => &text,
+    };
+    for (i, c) in body.char_indices() {
+        let byte = match doc.encoding {
+            Encoding::Utf8 => unreachable!(),
+            Encoding::Latin1 => u8::try_from(c as u32).ok(),
+            Encoding::Windows1252 => {
+                let mut buf = [0; 4];
+                let (bytes, _, unmappable) =
+                    encoding_rs::WINDOWS_1252.encode(c.encode_utf8(&mut buf));
+                (!unmappable).then(|| bytes[0])
             }
-            for c in chars {
-                let n = c as u32;
-                if n < 256 {
-                    out.push(n as u8);
-                } else {
-                    // Not representable: fall back to UTF-8 for this character.
-                    let mut buf = [0; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                }
+        };
+        match byte {
+            Some(b) => out.push(b),
+            None => {
+                let before = &body[..i];
+                let line_start = before.rfind('\n').map_or(0, |p| p + 1);
+                return Err(EncodeError {
+                    ch: c,
+                    encoding: doc.encoding,
+                    line: before.matches('\n').count() + 1,
+                    column: before[line_start..].chars().count() + 1,
+                });
             }
-            out
         }
     }
+    Ok(out)
 }
 
 struct Writer<'a> {
@@ -267,6 +315,7 @@ mod tests {
                 after_key: None,
                 op: Operator::Eq,
                 after_op: None,
+                version: None,
             }),
             value: v,
             after: None,
