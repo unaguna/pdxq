@@ -2,6 +2,7 @@
 name = "pdxq"
 version = "0.1.0"
 edition = "2024"
+repository = "https://github.com/unaguna/pdxq"
 rust-version = "1.88"
 
 [dependencies]
@@ -9,3 +10,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 encoding_rs = "0.8.44"
 regex = "1.13.2"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
