@@ -62,6 +62,7 @@ pub fn to_raw(v: &Val) -> String {
     match v.atom() {
         Atom::Str(s) => s.to_string(),
         Atom::Num(n) => fmt_num(n),
+        Atom::Int(i) => i.to_string(),
         _ => to_pdx(v),
     }
 }
@@ -81,6 +82,7 @@ pub fn to_json_value(v: &Val, with_location: bool) -> Json {
         Val::Null => Json::Null,
         Val::Bool(b) => Json::Bool(*b),
         Val::Num(n) => num_json(*n),
+        Val::Int(i) => int_json(*i),
         Val::Str(s) => Json::String(s.to_string()),
         Val::Arr(a) => Json::Array(a.iter().map(|x| to_json_value(x, with_location)).collect()),
         Val::Node(n) => node_json(n, with_location),
@@ -92,6 +94,17 @@ fn num_json(n: f64) -> Json {
         Json::from(n as i64)
     } else {
         serde_json::Number::from_f64(n).map_or(Json::Null, Json::Number)
+    }
+}
+
+/// Integers beyond 64 bits are rounded: `serde_json` cannot hold them.
+fn int_json(i: i128) -> Json {
+    if let Ok(i) = i64::try_from(i) {
+        Json::from(i)
+    } else if let Ok(u) = u64::try_from(i) {
+        Json::from(u)
+    } else {
+        num_json(i as f64)
     }
 }
 
@@ -140,6 +153,7 @@ fn val_entry(v: &Val, depth: usize) -> Entry {
         Val::Null => scalar_entry("null"),
         Val::Bool(b) => scalar_entry(if *b { "true" } else { "false" }),
         Val::Num(n) => scalar_entry(&fmt_num(*n)),
+        Val::Int(i) => scalar_entry(&i.to_string()),
         Val::Str(s) => scalar_entry(s),
         Val::Arr(items) => keyless(Value::Block(Block {
             entries: items.iter().map(|x| val_entry(x, depth + 1)).collect(),

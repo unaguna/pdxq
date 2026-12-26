@@ -1,7 +1,11 @@
+mod outfile;
+
 use clap::Parser;
+use outfile::OutFile;
 use pdxq::cst::LineIndex;
 use pdxq::json::{ToJsonOptions, from_json, to_json};
 use pdxq::query::{Env, LocTable, Query, Val, output};
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -101,16 +105,30 @@ struct Cli {
     #[arg(long)]
     with_location: bool,
 
+    /// Write the result to FILE instead of stdout. The file is replaced only
+    /// after everything has been written, so it can also be an input file.
+    /// It is left as it was when --from-json fails, or when there were
+    /// errors and no output.
+    #[arg(short, long, value_name = "FILE", conflicts_with = "write")]
+    output: Option<PathBuf>,
+
     /// --from-json: write each document back to the file named by its "path".
+    /// Nothing is written if any document has an error. Files that would not
+    /// change are left alone.
     #[arg(short, long, requires = "from_json")]
     write: bool,
+
+    /// --write: only print the names of the files that would change.
+    #[arg(long, requires = "write")]
+    dry_run: bool,
 
     /// Do not print parser warnings.
     #[arg(short, long)]
     quiet: bool,
 }
 
-/// Exit codes, as in jq.
+/// Exit codes, as in jq.  `EXIT_USAGE` is also for files that cannot be read,
+/// parsed or written, in every mode.
 const EXIT_FALSY: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 const EXIT_COMPILE: u8 = 3;
@@ -145,7 +163,7 @@ fn real_main() -> ExitCode {
             if ok {
                 ExitCode::SUCCESS
             } else {
-                ExitCode::FAILURE
+                ExitCode::from(EXIT_USAGE)
             }
         })
     } else {
@@ -156,9 +174,65 @@ fn real_main() -> ExitCode {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("pdxq: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(EXIT_USAGE)
         }
     }
+}
+
+/// Where results go: stdout, or the file given with --output.
+enum Output {
+    Stdout(io::BufWriter<io::StdoutLock<'static>>),
+    File(OutFile, PathBuf),
+}
+
+impl Output {
+    fn open(cli: &Cli) -> io::Result<Output> {
+        match &cli.output {
+            Some(p) if p.as_os_str() != "-" => match OutFile::create(p) {
+                Ok(f) => Ok(Output::File(f, p.clone())),
+                Err(e) => Err(with_path(e, p)),
+            },
+            _ => Ok(Output::Stdout(io::BufWriter::new(io::stdout().lock()))),
+        }
+    }
+
+    /// Whether this is a file that nothing has been written to.
+    fn is_empty_file(&self) -> bool {
+        matches!(self, Output::File(f, _) if f.is_empty())
+    }
+
+    /// Completes the output.  With `keep_old`, an --output file is left as it
+    /// was before.
+    fn finish(self, keep_old: bool) -> io::Result<()> {
+        match self {
+            Output::Stdout(mut out) => out.flush(),
+            Output::File(_, path) if keep_old => {
+                eprintln!("pdxq: {}: not written because of errors", path.display());
+                Ok(())
+            }
+            Output::File(f, path) => f.commit().map_err(|e| with_path(e, &path)),
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Output::Stdout(out) => out.write(buf),
+            Output::File(f, _) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Output::Stdout(out) => out.flush(),
+            Output::File(f, _) => f.flush(),
+        }
+    }
+}
+
+fn with_path(e: io::Error, path: &Path) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 /// Expands directories into the script files they contain, sorted.  With
@@ -232,8 +306,7 @@ fn read_input(path: Option<&Path>) -> io::Result<Vec<u8>> {
 }
 
 fn run_to_json(cli: &Cli) -> io::Result<bool> {
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = Output::open(cli)?;
     let mut ok = true;
     for path in collect_inputs(&cli.files, false)? {
         let name = path
@@ -281,20 +354,26 @@ fn run_to_json(cli: &Cli) -> io::Result<bool> {
         }
         out.write_all(b"\n")?;
     }
-    out.flush()?;
+    let keep_old = !ok && out.is_empty_file();
+    out.finish(keep_old)?;
     Ok(ok)
 }
 
 fn run_from_json(cli: &Cli) -> io::Result<bool> {
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = Output::open(cli)?;
     let mut ok = true;
+    // With --write: the files to replace, written only if all went well.
+    let mut changes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut targets = HashSet::new();
     for path in collect_json_inputs(&cli.files) {
         let name = path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<stdin>".into());
-        let bytes = match read_input(path.as_deref()) {
+        let bytes = read_input(path.as_deref())
+            .map_err(|e| e.to_string())
+            .and_then(|b| decode_json_input(b).map_err(str::to_owned));
+        let bytes = match bytes {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("pdxq: {name}: {e}");
@@ -330,18 +409,19 @@ fn run_from_json(cli: &Cli) -> io::Result<bool> {
                 }
             };
             if cli.write {
-                match value.get("path").and_then(|p| p.as_str()) {
-                    Some(target) => {
-                        if let Err(e) = std::fs::write(target, &bytes) {
-                            eprintln!("pdxq: {target}: {e}");
-                            ok = false;
-                        }
-                    }
-                    None => {
-                        eprintln!(
-                            "pdxq: {name}: document {}: --write needs a \"path\" field",
-                            i + 1
-                        );
+                let Some(target) = value.get("path").and_then(|p| p.as_str()) else {
+                    eprintln!(
+                        "pdxq: {name}: document {}: --write needs a \"path\" field",
+                        i + 1
+                    );
+                    ok = false;
+                    continue;
+                };
+                match plan_write(target, &bytes, &mut targets) {
+                    Ok(true) => changes.push((target.to_owned(), bytes)),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("pdxq: {target}: {e}");
                         ok = false;
                     }
                 }
@@ -350,8 +430,47 @@ fn run_from_json(cli: &Cli) -> io::Result<bool> {
             }
         }
     }
-    out.flush()?;
+    if cli.write {
+        if !ok {
+            eprintln!("pdxq: no files were written because of errors");
+        } else if cli.dry_run {
+            for (target, _) in &changes {
+                writeln!(out, "{target}")?;
+            }
+        } else {
+            for (target, bytes) in &changes {
+                if let Err(e) = write_file(Path::new(target), bytes) {
+                    eprintln!("pdxq: {target}: {e}");
+                    ok = false;
+                }
+            }
+        }
+    }
+    out.finish(!ok)?;
     Ok(ok)
+}
+
+/// Checks a file that --write is about to replace.  Returns whether its
+/// content would change.  `seen` holds the files of the earlier documents.
+fn plan_write(target: &str, bytes: &[u8], seen: &mut HashSet<PathBuf>) -> io::Result<bool> {
+    let path = Path::new(target);
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !seen.insert(real) {
+        return Err(io::Error::other("more than one document has this \"path\""));
+    }
+    match std::fs::read(path) {
+        Ok(old) if old == bytes => return Ok(false),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    outfile::check_writable(path)?;
+    Ok(true)
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = OutFile::create(path)?;
+    f.write_all(bytes)?;
+    f.commit()
 }
 
 fn collect_json_inputs(files: &[PathBuf]) -> Vec<Option<PathBuf>> {
@@ -364,8 +483,19 @@ fn collect_json_inputs(files: &[PathBuf]) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
-/// Decodes a query file: UTF-8 (BOM optional) or UTF-16 with BOM.
-fn decode_query_file(bytes: &[u8]) -> Result<String, &'static str> {
+/// Converts JSON input to UTF-8 without BOM.  Redirecting in PowerShell 5.1
+/// makes UTF-16 files.
+fn decode_json_input(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    match bytes.as_slice() {
+        [0xEF, 0xBB, 0xBF, ..] | [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => {
+            decode_text(&bytes).map(String::into_bytes)
+        }
+        _ => Ok(bytes),
+    }
+}
+
+/// Decodes UTF-8 (BOM optional) or UTF-16 with BOM.
+fn decode_text(bytes: &[u8]) -> Result<String, &'static str> {
     let utf16 = |rest: &[u8], from: fn([u8; 2]) -> u16| {
         let (pairs, []) = rest.as_chunks::<2>() else {
             return Err("invalid UTF-16");
@@ -398,7 +528,7 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
                 return Ok(ExitCode::from(EXIT_USAGE));
             }
         };
-        owned = match decode_query_file(&bytes) {
+        owned = match decode_text(&bytes) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("pdxq: {}: {e}", path.display());
@@ -433,12 +563,11 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
         }
     }
 
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
+    let mut out = Output::open(cli)?;
     let mut code = 0u8;
     let mut runtime_error = false;
     let mut last: Option<bool> = None;
-    let mut run = |input: &Val, out: &mut io::BufWriter<io::StdoutLock>| -> io::Result<()> {
+    let mut run = |input: &Val, out: &mut Output| -> io::Result<()> {
         match query.run(input, &env) {
             Ok(results) => {
                 for v in &results {
@@ -449,11 +578,8 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
                 }
             }
             Err(e) => {
-                let file = match input {
-                    Val::Node(n) => n.doc.path.as_deref().unwrap_or("<stdin>"),
-                    _ => "<input>",
-                };
-                eprintln!("pdxq: error ({file}): {}", e.message());
+                let at = e.location().unwrap_or_else(|| "<input>".into());
+                eprintln!("pdxq: error ({at}): {}", e.message());
                 runtime_error = true;
             }
         }
@@ -498,10 +624,11 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
             run(&Val::Arr(std::rc::Rc::new(inputs)), &mut out)?;
         }
     }
-    out.flush()?;
     if runtime_error {
         code = EXIT_RUNTIME;
     }
+    let keep_old = code != 0 && out.is_empty_file();
+    out.finish(keep_old)?;
     if code == 0 && cli.exit_status && last != Some(true) {
         code = EXIT_FALSY;
     }
