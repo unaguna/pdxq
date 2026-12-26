@@ -9,15 +9,43 @@ use std::rc::Rc;
 
 /// A runtime error.  `error(v)` raises any value; `try ... catch` gets it.
 #[derive(Debug, Clone)]
-pub struct RunError(pub Val);
+pub struct RunError {
+    pub value: Val,
+    /// The entry (or file) that caused the error.
+    at: Option<Node>,
+}
 
 impl RunError {
     fn msg(s: impl Into<String>) -> RunError {
-        RunError(Val::str(s.into()))
+        RunError::raise(Val::str(s.into()))
+    }
+
+    fn raise(value: Val) -> RunError {
+        RunError { value, at: None }
+    }
+
+    /// Records where the error happened, unless that is already known or `v`
+    /// is not an entry.
+    fn at(mut self, v: &Val) -> RunError {
+        if let (None, Val::Node(n)) = (&self.at, v) {
+            self.at = Some(n.clone());
+        }
+        self
+    }
+
+    /// `file:line` of the entry that caused the error, or only the file.
+    /// `None` when no file was involved.
+    pub fn location(&self) -> Option<String> {
+        let n = self.at.as_ref()?;
+        let file = n.doc.path.as_deref().unwrap_or("<stdin>");
+        Some(match n.line() {
+            Some(l) => format!("{file}:{l}"),
+            None => file.to_string(),
+        })
     }
 
     pub fn message(&self) -> String {
-        match &self.0 {
+        match &self.value {
             Val::Str(s) => s.to_string(),
             v => format!("{} (not a string)", to_text(v)),
         }
@@ -74,6 +102,18 @@ fn err<T>(s: impl Into<String>) -> R<T> {
     Err(RunError::msg(s))
 }
 
+/// An error caused by the value `v`.
+fn err_at<T>(v: &Val, s: impl Into<String>) -> R<T> {
+    Err(RunError::msg(s).at(v))
+}
+
+/// An error caused by an operand: the one that is not a number, if it is an
+/// entry, or else whichever is an entry.
+fn err_operands<T>(l: &Val, r: &Val, s: impl Into<String>) -> R<T> {
+    let (first, second) = if l.as_num().is_some() { (r, l) } else { (l, r) };
+    Err(RunError::msg(s).at(first).at(second))
+}
+
 /// Short description of a value for error messages.
 fn desc(v: &Val) -> String {
     let t = v.type_name();
@@ -82,7 +122,7 @@ fn desc(v: &Val) -> String {
             let s: String = s.chars().take(30).collect();
             format!("{t} \"{s}\"")
         }
-        Atom::Num(n) => format!("{t} {}", fmt_num(n)),
+        Atom::Num(_) | Atom::Int(_) => format!("{t} {}", to_text(v)),
         _ => t.to_string(),
     }
 }
@@ -93,12 +133,19 @@ pub fn to_text(v: &Val) -> String {
         Atom::Null => "null".into(),
         Atom::Bool(b) => b.to_string(),
         Atom::Num(n) => fmt_num(n),
+        Atom::Int(i) => i.to_string(),
         Atom::Str(s) => s.to_string(),
         Atom::Arr(_) | Atom::Block(_) => super::output::to_pdx(v),
     }
 }
 
+/// Evaluates `ast`.  An error that does not yet name the entry that caused it
+/// gets the input here, so the innermost entry is reported.
 fn eval(ast: &Ast, input: &Val, env: &Env) -> Outs {
+    eval_ast(ast, input, env).map_err(|e| e.at(input))
+}
+
+fn eval_ast(ast: &Ast, input: &Val, env: &Env) -> Outs {
     match ast {
         Ast::Identity => Ok(vec![input.clone()]),
         Ast::Recurse => {
@@ -151,9 +198,14 @@ fn eval(ast: &Ast, input: &Val, env: &Env) -> Outs {
         }
         Ast::Neg(a) => eval(a, input, env)?
             .iter()
-            .map(|v| match v.as_num() {
-                Some(n) => Ok(Val::Num(-n)),
-                None => err(format!("cannot negate {}", desc(v))),
+            .map(|v| {
+                if let Some(i) = v.as_int().and_then(i128::checked_neg) {
+                    return Ok(Val::int(i));
+                }
+                match v.as_num() {
+                    Some(n) => Ok(Val::Num(-n)),
+                    None => err_at(v, format!("cannot negate {}", desc(v))),
+                }
             })
             .collect(),
         Ast::Bin(op, a, b) => {
@@ -194,11 +246,12 @@ fn eval(ast: &Ast, input: &Val, env: &Env) -> Outs {
         Ast::Try(body, catch) => match eval(body, input, env) {
             Ok(v) => Ok(v),
             Err(e) => match catch {
-                Some(c) => eval(c, &e.0, env),
+                Some(c) => eval(c, &e.value, env),
                 None => Ok(Vec::new()),
             },
         },
         Ast::Num(n) => Ok(vec![Val::Num(*n)]),
+        Ast::Int(i) => Ok(vec![Val::Int(*i)]),
         Ast::Str(s) => Ok(vec![Val::str(s.as_str())]),
         Ast::Interp(parts) => {
             let mut acc = vec![String::new()];
@@ -318,14 +371,32 @@ fn iterate(input: &Val) -> Outs {
 /// The `idx`-th item, counting from the end when negative.
 fn pick(items: &[Val], idx: &Val) -> R<Option<Val>> {
     let Some(i) = idx.as_num() else {
-        return err(format!("cannot use {} as an index", desc(idx)));
+        return err_at(idx, format!("cannot use {} as an index", desc(idx)));
     };
     let i = i.floor() as i64;
     let i = if i < 0 { items.len() as i64 + i } else { i };
     Ok(usize::try_from(i).ok().and_then(|i| items.get(i)).cloned())
 }
 
+/// Exact arithmetic on integers.  `None` when the result is not an integer or
+/// does not fit, and for other operands and operators.
+fn int_op(op: BinOp, l: &Val, r: &Val) -> Option<Val> {
+    let (a, b) = (l.as_int()?, r.as_int()?);
+    let n = match op {
+        BinOp::Add => a.checked_add(b)?,
+        BinOp::Sub => a.checked_sub(b)?,
+        BinOp::Mul => a.checked_mul(b)?,
+        BinOp::Div if a.checked_rem(b)? == 0 => a.checked_div(b)?,
+        BinOp::Mod => a.checked_rem(b)?,
+        _ => return None,
+    };
+    Some(Val::int(n))
+}
+
 fn binop(op: BinOp, l: &Val, r: &Val) -> R<Val> {
+    if let Some(v) = int_op(op, l, r) {
+        return Ok(v);
+    }
     let cmp = |want: fn(Ordering) -> bool| Val::Bool(compare(l, r).is_some_and(want));
     Ok(match op {
         BinOp::Eq => Val::Bool(equal(l, r)),
@@ -342,7 +413,13 @@ fn binop(op: BinOp, l: &Val, r: &Val) -> R<Val> {
                 (Some(a), Some(b)) => Val::Num(a + b),
                 _ => match (l.atom(), r.atom()) {
                     (Atom::Str(a), Atom::Str(b)) => Val::str(format!("{a}{b}")),
-                    _ => return err(format!("cannot add {} and {}", desc(l), desc(r))),
+                    _ => {
+                        return err_operands(
+                            l,
+                            r,
+                            format!("cannot add {} and {}", desc(l), desc(r)),
+                        );
+                    }
                 },
             },
         },
@@ -364,17 +441,17 @@ fn binop(op: BinOp, l: &Val, r: &Val) -> R<Val> {
                     BinOp::Div => "divide",
                     _ => "take the remainder of",
                 };
-                return err(format!("cannot {name} {} and {}", desc(l), desc(r)));
+                return err_operands(l, r, format!("cannot {name} {} and {}", desc(l), desc(r)));
             };
             match op {
                 BinOp::Sub => Val::Num(a - b),
                 BinOp::Mul => Val::Num(a * b),
-                BinOp::Div if b == 0.0 => return err("division by zero"),
+                BinOp::Div if b == 0.0 => return err_at(r, "division by zero"),
                 BinOp::Div => Val::Num(a / b),
                 _ => {
                     let (a, b) = (a.trunc() as i64, b.trunc() as i64);
                     if b == 0 {
-                        return err("remainder by zero");
+                        return err_at(r, "remainder by zero");
                     }
                     Val::Num((a % b) as f64)
                 }
@@ -404,7 +481,7 @@ fn cartesian(args: &[Ast], input: &Val, env: &Env, f: &mut dyn FnMut(&[Val]) -> 
 fn want_str<'a>(v: &'a Val, what: &str) -> R<&'a str> {
     match v.atom() {
         Atom::Str(s) => Ok(s),
-        _ => err(format!("{what}: expected a string, got {}", desc(v))),
+        _ => err_at(v, format!("{what}: expected a string, got {}", desc(v))),
     }
 }
 
@@ -555,9 +632,9 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         ("false", 0) => one(Val::Bool(false)),
         ("yes", 0) | ("no", 0) => one(Val::str(name)),
         ("not", 0) => one(Val::Bool(!input.truthy())),
-        ("error", 0) => Err(RunError(input.clone())),
+        ("error", 0) => Err(RunError::raise(input.clone())),
         ("error", 1) => match eval(a0(), input, env)?.into_iter().next() {
-            Some(v) => Err(RunError(v)),
+            Some(v) => Err(RunError::raise(v.clone()).at(&v)),
             None => Ok(Vec::new()),
         },
         ("select", 1) => {
@@ -579,6 +656,7 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
             Atom::Null => Val::Num(0.0),
             Atom::Bool(_) => return err("boolean has no length"),
             Atom::Num(n) => Val::Num(n.abs()),
+            Atom::Int(i) => i.checked_abs().map_or(Val::Num((i as f64).abs()), Val::int),
             Atom::Str(s) => Val::Num(s.chars().count() as f64),
             Atom::Arr(a) => Val::Num(a.len() as f64),
             Atom::Block(n) => Val::Num(n.children().map_or(0, <[_]>::len) as f64),
@@ -716,9 +794,10 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
             Val::Str(_) => input.clone(),
             _ => Val::str(to_text(input)),
         }),
-        ("tonumber", 0) => match input.as_num() {
-            Some(n) => one(Val::Num(n)),
-            None => err(format!("cannot convert {} to a number", desc(input))),
+        ("tonumber", 0) => match (input.as_int(), input.as_num()) {
+            (Some(i), _) => one(Val::int(i)),
+            (None, Some(n)) => one(Val::Num(n)),
+            (None, None) => err(format!("cannot convert {} to a number", desc(input))),
         },
         ("ascii_downcase", 0) | ("ascii_upcase", 0) => {
             let s = want_str(input, name)?;
@@ -729,6 +808,16 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
             }))
         }
         ("floor", 0) | ("ceil", 0) | ("round", 0) | ("abs", 0) => {
+            if let Some(i) = input.as_int() {
+                let i = if name == "abs" {
+                    i.checked_abs()
+                } else {
+                    Some(i)
+                };
+                if let Some(i) = i {
+                    return one(Val::int(i));
+                }
+            }
             let Some(n) = input.as_num() else {
                 return err(format!("{name}: expected a number, got {}", desc(input)));
             };
@@ -756,7 +845,7 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
             let key = match input.atom() {
                 Atom::Null => return one(Val::Null),
                 Atom::Str(s) => s.to_string(),
-                Atom::Num(_) => to_text(input),
+                Atom::Num(_) | Atom::Int(_) => to_text(input),
                 _ => return err(format!("loc: expected a key, got {}", desc(input))),
             };
             one(table.get(&key).map_or(Val::Null, |n| Val::Node(n.clone())))
@@ -887,7 +976,7 @@ fn node_fn(name: &str, input: &Val) -> Outs {
         "isblock" => Val::Bool(matches!(input.atom(), Atom::Block(_))),
         "isscalar" => Val::Bool(
             node.is_some_and(|n| n.scalar().is_some())
-                || matches!(input, Val::Str(_) | Val::Num(_)),
+                || matches!(input, Val::Str(_) | Val::Num(_) | Val::Int(_)),
         ),
         _ => unreachable!(),
     })

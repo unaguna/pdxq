@@ -1,6 +1,7 @@
 //! Tokenizer for the query language.
 
 use super::QueryError;
+use super::value::{Val, parse_int};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
@@ -16,6 +17,8 @@ pub enum Tok {
     /// `$name`
     Var(String),
     Num(f64),
+    /// An integer that `f64` cannot hold exactly.
+    Int(i128),
     /// `1936.1.1`: kept as text.
     Date(String),
     Str(Vec<StrPart>),
@@ -210,6 +213,10 @@ impl Lexer<'_> {
         let text = &self.src[start..self.pos];
         if parts >= 3 {
             Tok::Date(text.to_string())
+        } else if let Some(i) = parse_int(text)
+            && matches!(Val::int(i), Val::Int(_))
+        {
+            Tok::Int(i)
         } else {
             Tok::Num(text.parse().unwrap_or(0.0))
         }
