@@ -322,7 +322,7 @@ fn query_localisation() {
 #[test]
 fn to_json_rejects_localisation() {
     let (_, err, c) = code(&["--to-json", LOC], b"");
-    assert_eq!(c, 1);
+    assert_eq!(c, 2);
     assert!(err.contains("cannot be converted to JSON"), "{err}");
 }
 
@@ -384,4 +384,235 @@ fn loc_function() {
     let (_, err, c) = code(&["-n", r#""A" | loc"#], b"");
     assert_eq!(c, 5);
     assert!(err.contains("--loc"), "{err}");
+}
+
+/// A new directory for one test, removed when dropped.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("pdxq-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+
+    fn file(&self, name: &str, content: &[u8]) -> String {
+        let p = self.path(name);
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn conversion_failures_exit_with_2() {
+    assert_eq!(code(&["--to-json", "no/such/file.txt"], b"").2, 2);
+    assert_eq!(code(&["--to-json"], b"a = }").2, 2);
+    assert_eq!(code(&["--from-json", "no/such/file.json"], b"").2, 2);
+    assert_eq!(code(&["--from-json"], b"{").2, 2);
+}
+
+#[test]
+fn output_to_a_file() {
+    let dir = TempDir::new("output");
+    let input = dir.file("in.txt", "a = \"日本\"\r\nb = 1 # c\r\n".as_bytes());
+    let json = dir.path("out.json");
+    let (out, err, c) = code(&["--to-json", &input, "-o", &json], b"");
+    assert_eq!((out.as_str(), c), ("", 0), "{err}");
+    let back = dir.path("back.txt");
+    let (_, err, c) = code(&["--from-json", &json, "--output", &back], b"");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(read(&back), read(&input));
+
+    // An existing file is replaced, also when it is the input.
+    let (_, err, c) = code(&["-r", ".b", &back, "-o", &back], b"");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(read(&back), "1\n");
+
+    // Errors without any output leave the old file.
+    assert_eq!(code(&[".a | error", &input, "-o", &back], b"").2, 5);
+    assert_eq!(code(&[".a |", &input, "-o", &back], b"").2, 3);
+    let bad = br#"{"entries": [{"value": "x"}]} {"#;
+    let (_, err, c) = code(&["--from-json", "-o", &back], bad);
+    assert_eq!(c, 2);
+    assert!(err.contains("not written"), "{err}");
+    assert_eq!(read(&back), "1\n");
+
+    // A query without results makes an empty file, like a redirection.
+    assert_eq!(code(&[".nothing", &input, "-o", &back], b"").2, 0);
+    assert_eq!(read(&back), "");
+
+    let (_, err, c) = code(&[".", &input, "-o", &dir.path("no/dir.txt")], b"");
+    assert_eq!(c, 2);
+    assert!(err.contains("directory does not exist"), "{err}");
+    assert_eq!(dir.names(), ["back.txt", "in.txt", "out.json"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_keeps_links_permissions_and_devices() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("output-unix");
+    let real = dir.file("real.txt", b"old");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let link = dir.path("link.txt");
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+    assert_eq!(code(&["-n", "1", "-o", &link], b"").2, 0);
+    assert_eq!(read(&real), "1\n");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o440)).unwrap();
+    let (_, err, c) = code(&["-n", "2", "-o", &real], b"");
+    assert_eq!(c, 2);
+    assert!(err.contains("read-only"), "{err}");
+    assert_eq!(read(&real), "1\n");
+
+    let (out, _, c) = code(&["-n", "3", "-o", "/dev/stdout"], b"");
+    assert_eq!((out.as_str(), c), ("3\n", 0));
+}
+
+fn doc(path: &str, value: &str) -> String {
+    serde_json::json!({"path": path, "entries": [{"key": "a", "op": "=", "value": value}], "end": "\n"})
+        .to_string()
+}
+
+#[test]
+fn write_replaces_only_changed_files() {
+    let dir = TempDir::new("write");
+    let same = dir.file("same.txt", b"a = 1\n");
+    let changed = dir.file("changed.txt", b"a = 1\n");
+    let new = dir.path("new.txt");
+    let old_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let f = std::fs::File::options().write(true).open(&same).unwrap();
+    f.set_modified(old_time).unwrap();
+    drop(f);
+    let json = [doc(&same, "1"), doc(&changed, "2"), doc(&new, "3")].concat();
+
+    let (out, err, c) = code(&["--from-json", "--write", "--dry-run"], json.as_bytes());
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(out, format!("{changed}\n{new}\n"));
+    assert_eq!(read(&changed), "a = 1\n");
+    assert_eq!(dir.names(), ["changed.txt", "same.txt"]);
+
+    let (out, err, c) = code(&["--from-json", "--write"], json.as_bytes());
+    assert_eq!((out.as_str(), c), ("", 0), "{err}");
+    assert_eq!(read(&changed), "a = 2\n");
+    assert_eq!(read(&new), "a = 3\n");
+    let time = std::fs::metadata(&same).unwrap().modified().unwrap();
+    assert_eq!(time, old_time);
+    assert_eq!(dir.names(), ["changed.txt", "new.txt", "same.txt"]);
+}
+
+#[test]
+fn write_does_nothing_when_any_document_is_bad() {
+    let dir = TempDir::new("write-bad");
+    let file = dir.file("f.txt", b"a = 1\n");
+    let good = doc(&file, "2");
+    for bad in [
+        "{".to_owned(),
+        r#"{"entries": []}"#.to_owned(),
+        r#"{"entries": [{"vaule": 1}]}"#.to_owned(),
+        doc(&file, "3"),
+        doc(&dir.path("no/dir.txt"), "3"),
+    ] {
+        let json = format!("{good}{bad}");
+        let (_, err, c) = code(&["--from-json", "--write"], json.as_bytes());
+        assert_eq!(c, 2, "{bad}");
+        assert!(err.contains("no files were written"), "{err}");
+        assert_eq!(read(&file), "a = 1\n", "{bad}");
+    }
+}
+
+#[test]
+fn from_json_reads_files_made_by_powershell() {
+    let json = r#"{"entries": [{"key": "a", "op": "=", "value": "\u65e5"}], "end": "\n"}"#;
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(json.encode_utf16().flat_map(u16::to_le_bytes));
+    let utf8 = [&[0xEF, 0xBB, 0xBF][..], json.as_bytes()].concat();
+    for input in [utf16, utf8] {
+        let (out, err, c) = code(&["--from-json"], &input);
+        assert_eq!((out.as_str(), c), ("a = 日\n", 0), "{err}");
+    }
+}
+
+#[test]
+fn runtime_errors_have_line_numbers() {
+    let dir = TempDir::new("error-line");
+    let src = b"@X = 1\nf = {\n\tid = A\n\tcost = @X\n}\n";
+    let file = dir.file("q.txt", src);
+    for (query, line) in [
+        (".f | .cost + 1", ":4"),
+        (".f | 1 + .cost", ":4"),
+        ("(-.f.cost)", ":4"),
+        // The operand that is not a number is the cause.
+        (".\"@X\" * .f.cost", ":4"),
+        // The innermost entry, when the value itself is not one.
+        (".f | .cost | value | .x", ":4"),
+        (".f | (.cost | value) + 1", ":2"),
+        (".f | .id | error(\"bad\")", ":3"),
+        ("\"x\" | .x", ""),
+    ] {
+        let (_, err, c) = code(&[query, &file], b"");
+        assert_eq!(c, 5, "{query}");
+        assert!(
+            err.starts_with(&format!("pdxq: error ({file}{line}): ")),
+            "{query}: {err}"
+        );
+    }
+    // With -s, the file is still known.
+    let (_, err, _) = code(&["-s", ".[] | .f.cost + 1", &file, &file], b"");
+    assert!(err.contains("q.txt:4)"), "{err}");
+    let (_, err, _) = code(&["-n", "1 | .x"], b"");
+    assert!(err.starts_with("pdxq: error (<input>): "), "{err}");
+}
+
+#[test]
+fn large_integers_are_exact() {
+    let src = b"a = 12345678901234567890 b = 12345678901234567891";
+    let q =
+        "(.a + 0, .a == 12345678901234567891, .a < .b, .b - .a, (.a | tonumber), -.a, .a * 1.5)";
+    let (out, err, c) = code(&["-r", q], src);
+    assert_eq!(c, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[..6],
+        [
+            "12345678901234567890",
+            "false",
+            "true",
+            "1",
+            "12345678901234567890",
+            "-12345678901234567890"
+        ]
+    );
+    assert!(lines[6].starts_with("185185183518518"), "{out}");
+    let (out, _, _) = code(&["-j", "-c", "[.b, .a | tonumber] | sort | ., type"], src);
+    assert_eq!(
+        out,
+        "[12345678901234567890,12345678901234567891]\n\"array\"\n"
+    );
 }

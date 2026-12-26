@@ -116,6 +116,8 @@ pub enum Val {
     Null,
     Bool(bool),
     Num(f64),
+    /// An integer that `f64` cannot hold exactly; made by [`Val::int`].
+    Int(i128),
     Str(Rc<str>),
     Arr(Rc<Vec<Val>>),
     Node(Node),
@@ -127,6 +129,7 @@ pub enum Atom<'a> {
     Null,
     Bool(bool),
     Num(f64),
+    Int(i128),
     Str(&'a str),
     Arr(&'a [Val]),
     Block(&'a Node),
@@ -137,11 +140,21 @@ impl Val {
         Val::Str(s.into())
     }
 
+    /// An integer: `Num` where that is exact, `Int` otherwise.
+    pub fn int(i: i128) -> Val {
+        if i.unsigned_abs() < MAX_SAFE {
+            Val::Num(i as f64)
+        } else {
+            Val::Int(i)
+        }
+    }
+
     pub fn atom(&self) -> Atom<'_> {
         match self {
             Val::Null => Atom::Null,
             Val::Bool(b) => Atom::Bool(*b),
             Val::Num(n) => Atom::Num(*n),
+            Val::Int(i) => Atom::Int(*i),
             Val::Str(s) => Atom::Str(s),
             Val::Arr(a) => Atom::Arr(a),
             Val::Node(n) => match n.scalar() {
@@ -159,7 +172,7 @@ impl Val {
         match self.atom() {
             Atom::Null => "null",
             Atom::Bool(_) => "boolean",
-            Atom::Num(_) => "number",
+            Atom::Num(_) | Atom::Int(_) => "number",
             Atom::Str(_) => "string",
             Atom::Arr(_) => "array",
             Atom::Block(_) => "block",
@@ -167,14 +180,79 @@ impl Val {
     }
 
     /// The number this value stands for: a number, or a string that is
-    /// written as a number (`10`, `-.15`, `1.000`).
+    /// written as a number (`10`, `-.15`, `1.000`).  Large integers are
+    /// rounded; see [`Val::as_int`].
     pub fn as_num(&self) -> Option<f64> {
         match self.atom() {
             Atom::Num(n) => Some(n),
+            Atom::Int(i) => Some(i as f64),
             Atom::Str(s) => parse_num(s),
             _ => None,
         }
     }
+}
+
+/// Integers below this (2^53) are exact in `f64`.
+const MAX_SAFE: u128 = 1 << 53;
+
+/// A number for comparisons, which must not round large integers.
+enum Number {
+    Int(i128),
+    Float(f64),
+}
+
+impl Val {
+    /// The integer this value stands for, if its exact value is known.
+    pub fn as_int(&self) -> Option<i128> {
+        match self.atom() {
+            Atom::Int(i) => Some(i),
+            Atom::Num(n) => (n.fract() == 0.0 && n.abs() < MAX_SAFE as f64).then_some(n as i128),
+            Atom::Str(s) => parse_int(s),
+            _ => None,
+        }
+    }
+
+    fn number(&self) -> Option<Number> {
+        match self.as_int() {
+            Some(i) => Some(Number::Int(i)),
+            None => self.as_num().map(Number::Float),
+        }
+    }
+}
+
+/// Compares by exact value, so that the order stays transitive when integers
+/// and floats are mixed.
+fn compare_numbers(a: &Number, b: &Number) -> Option<Ordering> {
+    match (a, b) {
+        (Number::Int(x), Number::Int(y)) => Some(x.cmp(y)),
+        (Number::Float(x), Number::Float(y)) => x.partial_cmp(y),
+        (Number::Int(x), Number::Float(y)) => compare_int_float(*x, *y),
+        (Number::Float(x), Number::Int(y)) => compare_int_float(*y, *x).map(Ordering::reverse),
+    }
+}
+
+fn compare_int_float(i: i128, f: f64) -> Option<Ordering> {
+    const LIMIT: f64 = (1u128 << 127) as f64;
+    if f.is_nan() {
+        None
+    } else if f >= LIMIT {
+        Some(Ordering::Less)
+    } else if f < -LIMIT {
+        Some(Ordering::Greater)
+    } else {
+        let whole = f.trunc();
+        Some(i.cmp(&(whole as i128)).then(whole.total_cmp(&f)))
+    }
+}
+
+/// An integer such as `10` or `-3.000`.  `None` for other numbers, and for
+/// integers beyond `i128`.
+pub fn parse_int(s: &str) -> Option<i128> {
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if !frac.bytes().all(|c| c == b'0') {
+        return None;
+    }
+    int.parse().ok()
 }
 
 pub fn parse_num(s: &str) -> Option<f64> {
@@ -215,8 +293,8 @@ fn is_yes(s: &str) -> Option<bool> {
 /// Equality for `==`: numbers by value (`1.000 == 1`), `yes`/`no` equal to
 /// `true`/`false`, blocks by content.
 pub fn equal(a: &Val, b: &Val) -> bool {
-    if let (Some(x), Some(y)) = (a.as_num(), b.as_num()) {
-        return x == y;
+    if let (Some(x), Some(y)) = (a.number(), b.number()) {
+        return compare_numbers(&x, &y) == Some(Ordering::Equal);
     }
     match (a.atom(), b.atom()) {
         (Atom::Null, Atom::Null) => true,
@@ -266,8 +344,8 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 /// compared meaningfully (a number and a word, a date and a number): the
 /// comparison is then false, so `select(.cost > 10)` skips `cost = @CONST`.
 pub fn compare(a: &Val, b: &Val) -> Option<Ordering> {
-    if let (Some(x), Some(y)) = (a.as_num(), b.as_num()) {
-        return x.partial_cmp(&y);
+    if let (Some(x), Some(y)) = (a.number(), b.number()) {
+        return compare_numbers(&x, &y);
     }
     match (a.atom(), b.atom()) {
         (Atom::Str(x), Atom::Str(y)) => match (parse_date(x), parse_date(y)) {
@@ -275,7 +353,8 @@ pub fn compare(a: &Val, b: &Val) -> Option<Ordering> {
             (None, None) => Some(x.cmp(y)),
             _ => None,
         },
-        (Atom::Num(_), Atom::Str(_)) | (Atom::Str(_), Atom::Num(_)) => None,
+        (Atom::Num(_) | Atom::Int(_), Atom::Str(_))
+        | (Atom::Str(_), Atom::Num(_) | Atom::Int(_)) => None,
         _ => Some(total_order(a, b)),
     }
 }
@@ -285,7 +364,7 @@ fn rank(v: &Val) -> u8 {
         Atom::Null => 0,
         Atom::Bool(false) => 1,
         Atom::Bool(true) => 2,
-        Atom::Num(_) => 3,
+        Atom::Num(_) | Atom::Int(_) => 3,
         Atom::Str(s) if parse_num(s).is_some() => 3,
         Atom::Str(_) => 4,
         Atom::Arr(_) => 5,
@@ -332,6 +411,28 @@ mod tests {
         assert_eq!(parse_num("1936.1.1"), None);
         assert_eq!(fmt_num(20.0), "20");
         assert_eq!(fmt_num(0.5), "0.5");
+    }
+
+    #[test]
+    fn large_integers() {
+        let s = |x: &str| Val::str(x);
+        let (a, b) = (s("12345678901234567890"), s("12345678901234567891"));
+        assert!(!equal(&a, &b));
+        assert!(equal(&a, &s("+12345678901234567890.000")));
+        assert_eq!(compare(&a, &b), Some(Ordering::Less));
+        assert!(equal(&a, &Val::int(12345678901234567890)));
+        // Both round to the same f64, but only one is equal to it.
+        let f = Val::Num(9007199254740992.0);
+        assert!(equal(&s("9007199254740992"), &f));
+        assert_eq!(compare(&s("9007199254740993"), &f), Some(Ordering::Greater));
+        // Integers against fractions and floats beyond i128.
+        assert_eq!(compare(&s("-1"), &s("-1.5")), Some(Ordering::Greater));
+        assert_eq!(compare(&s("1"), &s("1.5")), Some(Ordering::Less));
+        assert_eq!(compare(&a, &Val::Num(1e300)), Some(Ordering::Less));
+        assert_eq!(compare(&a, &Val::Num(-1e300)), Some(Ordering::Greater));
+        assert!(matches!(Val::int(-5), Val::Num(n) if n == -5.0));
+        assert_eq!(parse_int("."), None);
+        assert_eq!(parse_int("1936.1.1"), None);
     }
 
     #[test]
