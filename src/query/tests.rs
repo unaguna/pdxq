@@ -131,6 +131,28 @@ fn language_features() {
     assert_eq!(raw("\"yes\" == true"), "true");
 }
 
+/// Used to panic: dates and other strings were treated as equal.
+#[test]
+fn sorting_dates_with_other_strings() {
+    assert_eq!(
+        raw(r#"["b", "1939.1.1", "a", 5, "1936.10.1", "1936.2.1", "0x"] | sort | join(" ")"#),
+        "5 1936.2.1 1936.10.1 1939.1.1 0x a b"
+    );
+    let items: Vec<String> = (0..200)
+        .map(|i| match i % 3 {
+            0 => format!("\"{}.1.1\"", 1900 + i * 37 % 100),
+            1 => format!("\"w{}\"", i * 53 % 200),
+            _ => format!("\"{}x\"", i * 71 % 200),
+        })
+        .collect();
+    let list = items.join(",");
+    assert_eq!(raw(&format!("[{list}] | sort | length")), "200");
+    assert_eq!(
+        raw(&format!("[{list}] | group_by(.) | map(length) | add")),
+        "200"
+    );
+}
+
 #[test]
 fn pdx_output_keeps_comments_and_reindents() {
     assert_eq!(
