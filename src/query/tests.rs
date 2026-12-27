@@ -156,6 +156,22 @@ fn sorting_dates_with_other_strings() {
     }
 }
 
+/// Used to overflow the stack.
+#[test]
+fn comparing_equal_nulls_and_booleans() {
+    assert_eq!(
+        raw(r#"[true, null, 1, false, null, true, false] | sort | map(tostring) | join(" ")"#),
+        "null null false false true true 1"
+    );
+    // Every item has the same key.
+    assert_eq!(raw("[1, 2, 3] | group_by(null) | length"), "1");
+    assert_eq!(raw("[2, 1] | sort_by(true) | .[0]"), "2");
+    assert_eq!(raw("[null, null] | unique | length"), "1");
+    assert_eq!(raw("[null, null] | min == null"), "true");
+    assert_eq!(raw("null <= null and true >= true"), "true");
+    assert_eq!(raw("null < null or false < false"), "false");
+}
+
 #[test]
 fn pdx_output_keeps_comments_and_reindents() {
     assert_eq!(

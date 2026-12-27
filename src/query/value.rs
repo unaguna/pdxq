@@ -397,6 +397,8 @@ pub fn total_order(a: &Val, b: &Val) -> Ordering {
         (Atom::Block(x), Atom::Block(y)) => {
             (x.doc.path.as_deref(), &x.path[..]).cmp(&(y.doc.path.as_deref(), &y.path[..]))
         }
+        // The rank says it all.  `compare` would come back here, forever.
+        (Atom::Null | Atom::Bool(_), _) => Ordering::Equal,
         // `compare` has no answer for a date and another string.  They must not
         // count as equal: that would not be a total order, and sorting could
         // panic.
