@@ -274,6 +274,10 @@ fn parse_date(s: &str) -> Option<Vec<u64>> {
     parts.iter().map(|p| p.parse().ok()).collect()
 }
 
+fn is_date(v: &Val) -> bool {
+    matches!(v.atom(), Atom::Str(s) if parse_date(s).is_some())
+}
+
 pub fn fmt_num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
@@ -373,8 +377,8 @@ fn rank(v: &Val) -> u8 {
 }
 
 /// A total order for `sort`, `unique`, `min` and `max`: null < false < true
-/// < numbers < strings < arrays < blocks, with numbers and dates compared by
-/// value.
+/// < numbers < dates < other strings < arrays < blocks, with numbers and dates
+/// compared by value.
 pub fn total_order(a: &Val, b: &Val) -> Ordering {
     let (ra, rb) = (rank(a), rank(b));
     if ra != rb {
@@ -393,7 +397,10 @@ pub fn total_order(a: &Val, b: &Val) -> Ordering {
         (Atom::Block(x), Atom::Block(y)) => {
             (x.doc.path.as_deref(), &x.path[..]).cmp(&(y.doc.path.as_deref(), &y.path[..]))
         }
-        _ => compare(a, b).unwrap_or(Ordering::Equal),
+        // `compare` has no answer for a date and another string.  They must not
+        // count as equal: that would not be a total order, and sorting could
+        // panic.
+        _ => compare(a, b).unwrap_or_else(|| is_date(b).cmp(&is_date(a))),
     }
 }
 
