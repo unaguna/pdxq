@@ -1,7 +1,7 @@
 //! Printing query results as PDX script, raw text or JSON.
 
 use super::value::{Atom, Node, Val, fmt_num};
-use crate::cst::{Block, Document, Entry, Format, Scalar, Value};
+use crate::cst::{Block, Document, Entry, Format, Scalar, Text, Value};
 use crate::json::{ToJsonOptions, entry_to_json, to_json};
 use crate::loc;
 use crate::writer::{is_valid_bare, sanitize_quoted, write_document};
@@ -27,7 +27,7 @@ pub fn to_pdx(v: &Val) -> String {
     }
     let mut doc = Document::new();
     doc.entries.push(val_entry(v, 0));
-    doc.end = Some(String::new());
+    doc.end = Some(Text::new());
     write_document(&doc)
 }
 
@@ -194,9 +194,12 @@ fn val_entry(v: &Val, depth: usize) -> Entry {
 /// Moves the layout of `e` from depth `from` to depth `to`: after each line
 /// break, `from` indentation units are replaced by `to` tabs.
 fn reindent_entry(e: &mut Entry, unit: &str, from: usize, to: usize) {
-    let fix = |t: &mut Option<String>| {
-        if let Some(s) = t {
-            *s = reindent(s, unit, from, to);
+    let fix = |t: &mut Option<Text>| {
+        // Only line breaks are affected.
+        if let Some(s) = t
+            && s.contains('\n')
+        {
+            *s = reindent(s, unit, from, to).into();
         }
     };
     fix(&mut e.before);
@@ -208,11 +211,9 @@ fn reindent_entry(e: &mut Entry, unit: &str, from: usize, to: usize) {
     let block = match &mut e.value {
         Value::Scalar(_) => return,
         Value::Block(b) => b,
-        Value::Tagged {
-            after_tag, block, ..
-        } => {
-            fix(after_tag);
-            block
+        Value::Tagged(t) => {
+            fix(&mut t.after_tag);
+            &mut t.block
         }
     };
     fix(&mut block.close);

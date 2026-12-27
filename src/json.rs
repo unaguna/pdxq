@@ -21,7 +21,7 @@
 //! before the end of the file), `trivia` (layout and comments that differ
 //! from the default layout) and `line` (with `--with-location`).
 
-use crate::cst::{Block, Document, Encoding, Entry, Key, Operator, Scalar, Value};
+use crate::cst::{Block, Document, Encoding, Entry, Key, Operator, Scalar, Tagged, Text, Value};
 use crate::writer::{Ctx, Layout, is_valid_bare, sanitize_quoted};
 use serde_json::{Map, Value as Json};
 
@@ -71,7 +71,7 @@ pub fn to_json(doc: &Document, opts: &ToJsonOptions) -> Json {
         && let Some(end) = &doc.end
         && *end != layout.end(doc)
     {
-        m.insert("end".into(), end.clone().into());
+        m.insert("end".into(), end.as_str().into());
     }
     Json::Object(m)
 }
@@ -103,19 +103,19 @@ impl ToJson<'_> {
     fn entry(&self, e: &Entry, ctx: Ctx) -> Json {
         let mut m = Map::new();
         let mut trivia = Map::new();
-        let mut put = |name: &str, actual: &Option<String>, default: &str| {
+        let mut put = |name: &str, actual: &Option<Text>, default: &str| {
             if let Some(a) = actual
                 && a != default
             {
-                trivia.insert(name.into(), a.clone().into());
+                trivia.insert(name.into(), a.as_str().into());
             }
         };
         put("before", &e.before, &self.layout.before(ctx));
         if let Some(k) = &e.key {
-            m.insert("key".into(), k.scalar.text.clone().into());
+            m.insert("key".into(), k.scalar.text.as_str().into());
             m.insert("op".into(), k.op.as_str().into());
             if let Some(v) = &k.version {
-                m.insert("version".into(), v.clone().into());
+                m.insert("version".into(), v.as_str().into());
             }
             put("after_key", &k.after_key, self.layout.after_key());
             put(
@@ -128,7 +128,7 @@ impl ToJson<'_> {
         let mut unclosed = false;
         match &e.value {
             Value::Scalar(s) => {
-                m.insert("value".into(), s.text.clone().into());
+                m.insert("value".into(), s.text.as_str().into());
                 if s.quoted {
                     m.insert("quoted".into(), true.into());
                 }
@@ -138,13 +138,14 @@ impl ToJson<'_> {
                 put("close", &b.close, &self.layout.close(b, depth));
                 unclosed = !b.closed;
             }
-            Value::Tagged {
-                tag,
-                after_tag,
-                block,
-            } => {
+            Value::Tagged(t) => {
+                let Tagged {
+                    tag,
+                    after_tag,
+                    block,
+                } = &**t;
                 m.insert("value".into(), self.block(block, depth));
-                m.insert("tag".into(), tag.clone().into());
+                m.insert("tag".into(), tag.as_str().into());
                 put("after_tag", after_tag, self.layout.after_tag());
                 put("close", &block.close, &self.layout.close(block, depth));
                 unclosed = !block.closed;
@@ -237,6 +238,10 @@ fn opt_bool(m: &Map<String, Json>, name: &str, path: &str) -> R<bool> {
     }
 }
 
+fn opt_text(m: &Map<String, Json>, name: &str, path: &str) -> R<Option<Text>> {
+    Ok(opt_str(m, name, path)?.map(Text::from))
+}
+
 /// Scalar text for a JSON string, number or boolean.
 fn scalar_text(v: &Json, path: &str) -> R<String> {
     match v {
@@ -299,7 +304,7 @@ pub fn from_json(v: &Json) -> R<Document> {
     if let Some(indent) = opt_str(m, "indent", "$")? {
         doc.indent = indent;
     }
-    doc.end = opt_str(m, "end", "$")?;
+    doc.end = opt_text(m, "end", "$")?;
     doc.entries = match m.get("entries") {
         Some(Json::Array(a)) => entries(a, "$.entries", true)?,
         _ => return err("$.entries", "expected an array"),
@@ -383,12 +388,12 @@ fn entry(v: &Json, path: &str, top_level: bool) -> R<Entry> {
             };
             Some(Key {
                 scalar: make_scalar(text, opt_bool(m, "key_quoted", path)?),
-                after_key: opt_str(trivia, "after_key", &tpath)?,
+                after_key: opt_text(trivia, "after_key", &tpath)?,
                 op,
                 after_op: if op == Operator::Implicit {
-                    Some(String::new())
+                    Some(Text::new())
                 } else {
-                    opt_str(trivia, "after_op", &tpath)?
+                    opt_text(trivia, "after_op", &tpath)?
                 },
                 version: None,
             })
@@ -401,7 +406,7 @@ fn entry(v: &Json, path: &str, top_level: bool) -> R<Entry> {
         Some(Json::Array(a)) => {
             let block = Block {
                 entries: entries(a, &vpath, false)?,
-                close: opt_str(trivia, "close", &tpath)?,
+                close: opt_text(trivia, "close", &tpath)?,
                 closed: !opt_bool(m, "unclosed", path)?,
             };
             match tag {
@@ -409,11 +414,11 @@ fn entry(v: &Json, path: &str, top_level: bool) -> R<Entry> {
                     if !is_valid_bare(&tag) {
                         return err(&format!("{path}.tag"), format!("invalid tag \"{tag}\""));
                     }
-                    Value::Tagged {
-                        tag,
-                        after_tag: opt_str(trivia, "after_tag", &tpath)?,
+                    Value::Tagged(Box::new(Tagged {
+                        tag: tag.into(),
+                        after_tag: opt_text(trivia, "after_tag", &tpath)?,
                         block,
-                    }
+                    }))
                 }
                 None => Value::Block(block),
             }
@@ -437,10 +442,10 @@ fn entry(v: &Json, path: &str, top_level: bool) -> R<Entry> {
         );
     }
     Ok(Entry {
-        before: opt_str(trivia, "before", &tpath)?,
+        before: opt_text(trivia, "before", &tpath)?,
         key,
         value,
-        after: opt_str(trivia, "after", &tpath)?,
+        after: opt_text(trivia, "after", &tpath)?,
         offset: 0,
     })
 }

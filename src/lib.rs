@@ -10,6 +10,7 @@ pub mod json;
 pub mod loc;
 pub mod parser;
 pub mod query;
+mod text;
 pub mod writer;
 
 pub use parser::{ParseError, Parsed, Warning, parse_bytes, parse_str};

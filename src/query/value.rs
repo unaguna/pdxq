@@ -1,6 +1,6 @@
 //! Values that flow through a query.
 
-use crate::cst::{Block, Document, Entry, LineIndex, Value};
+use crate::cst::{Block, Document, Entry, LineIndex, Text, Value};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -10,7 +10,7 @@ use std::rc::Rc;
 pub struct Doc {
     pub document: Document,
     /// Decoded source text, for line numbers.
-    pub source: String,
+    pub source: Text,
     /// File name (`None` for stdin).
     pub path: Option<String>,
     /// Built from `source` the first time a line number is needed.
@@ -107,7 +107,7 @@ pub fn block_of(v: &Value) -> Option<&Block> {
     match v {
         Value::Scalar(_) => None,
         Value::Block(b) => Some(b),
-        Value::Tagged { block, .. } => Some(block),
+        Value::Tagged(t) => Some(&t.block),
     }
 }
 
@@ -332,14 +332,9 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Scalar(x), Value::Scalar(y)) => x.text == y.text,
         (Value::Block(x), Value::Block(y)) => entries_equal(&x.entries, &y.entries),
-        (
-            Value::Tagged {
-                tag: t1, block: b1, ..
-            },
-            Value::Tagged {
-                tag: t2, block: b2, ..
-            },
-        ) => t1.eq_ignore_ascii_case(t2) && entries_equal(&b1.entries, &b2.entries),
+        (Value::Tagged(x), Value::Tagged(y)) => {
+            x.tag.eq_ignore_ascii_case(&y.tag) && entries_equal(&x.block.entries, &y.block.entries)
+        }
         _ => false,
     }
 }

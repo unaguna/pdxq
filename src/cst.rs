@@ -5,9 +5,11 @@
 //! and the order of (possibly duplicated) keys.
 //!
 //! "Trivia" (whitespace, comments and stray tokens that the parser chose to
-//! tolerate) is stored as raw text in `Option<String>` fields.  `Some` means
+//! tolerate) is stored as raw text in `Option<Text>` fields.  `Some` means
 //! "write exactly this"; `None` means "use the default layout", which is what
 //! entries created by hand (or from JSON without layout information) get.
+
+pub use crate::text::Text;
 
 /// A parsed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +27,7 @@ pub struct Document {
     /// Top-level statements.
     pub entries: Vec<Entry>,
     /// Trivia after the last entry, up to the end of the file.
-    pub end: Option<String>,
+    pub end: Option<Text>,
 }
 
 /// The syntax of a file.
@@ -72,12 +74,12 @@ impl Encoding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// Trivia before the entry.
-    pub before: Option<String>,
+    pub before: Option<Text>,
     pub key: Option<Key>,
     pub value: Value,
     /// Trivia after the value on the same line, only used for a trailing
     /// comment (`a = b # comment`).  The newline itself is not included.
-    pub after: Option<String>,
+    pub after: Option<Text>,
     /// Byte offset of the start of the entry in the source (0 when built by hand).
     pub offset: usize,
 }
@@ -87,13 +89,13 @@ pub struct Key {
     pub scalar: Scalar,
     /// Trivia between the key and the operator (or the `{` when the operator
     /// is implicit).
-    pub after_key: Option<String>,
+    pub after_key: Option<Text>,
     pub op: Operator,
     /// Trivia between the operator and the value.  Always empty when the
     /// operator is implicit.
-    pub after_op: Option<String>,
+    pub after_op: Option<Text>,
     /// Localisation files only: the number after the `:` (`KEY:0 "text"`).
-    pub version: Option<String>,
+    pub version: Option<Text>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,30 +149,36 @@ pub enum Value {
     Scalar(Scalar),
     Block(Block),
     /// `rgb { 1 2 3 }`, `hsv { ... }` and similar.
-    Tagged {
-        tag: String,
-        after_tag: Option<String>,
-        block: Block,
-    },
+    /// Boxed because it is rare, and would make every entry larger.
+    Tagged(Box<Tagged>),
+}
+
+/// A block with a tag before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tagged {
+    pub tag: Text,
+    /// Trivia between the tag and the `{`.
+    pub after_tag: Option<Text>,
+    pub block: Block,
 }
 
 /// A scalar token.  The text is kept exactly as written; for quoted scalars
 /// it is the raw text between the quotes, with escape sequences untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scalar {
-    pub text: String,
+    pub text: Text,
     pub quoted: bool,
 }
 
 impl Scalar {
-    pub fn bare(text: impl Into<String>) -> Self {
+    pub fn bare(text: impl Into<Text>) -> Self {
         Scalar {
             text: text.into(),
             quoted: false,
         }
     }
 
-    pub fn quoted(text: impl Into<String>) -> Self {
+    pub fn quoted(text: impl Into<Text>) -> Self {
         Scalar {
             text: text.into(),
             quoted: true,
@@ -183,7 +191,7 @@ pub struct Block {
     pub entries: Vec<Entry>,
     /// Trivia before the closing `}` (or before the end of the file when the
     /// block is not closed).
-    pub close: Option<String>,
+    pub close: Option<Text>,
     /// `false` when the file ended before the closing `}`.
     pub closed: bool,
 }

@@ -5,7 +5,8 @@
 //! warnings) without losing any text.
 
 use crate::cst::{
-    Block, Document, Encoding, Entry, Format, Key, Operator, Scalar, Value, is_value_tag,
+    Block, Document, Encoding, Entry, Format, Key, Operator, Scalar, Tagged, Text, Value,
+    is_value_tag,
 };
 use std::fmt;
 
@@ -46,20 +47,21 @@ impl fmt::Display for Warning {
 pub struct Parsed {
     pub document: Document,
     pub warnings: Vec<Warning>,
-    /// The decoded source text (without the BOM).  Entry offsets point into it.
-    pub source: String,
+    /// The decoded source text (without the BOM).  Entry offsets point into it,
+    /// and the texts in the document are parts of it.
+    pub source: Text,
 }
 
 /// Decodes raw bytes and parses them.
 pub fn parse_bytes(bytes: &[u8]) -> Result<Parsed, ParseError> {
-    decode_and_parse(bytes, parse_str)
+    decode_and_parse(bytes, parse_source)
 }
 
 /// Strips a UTF-8 BOM, decodes the rest (as Windows-1252 if it is not UTF-8) and
 /// parses it with `parse`.
 pub(crate) fn decode_and_parse(
     bytes: &[u8],
-    parse: impl FnOnce(&str) -> Result<Parsed, ParseError>,
+    parse: impl FnOnce(bool, Text) -> Result<Parsed, ParseError>,
 ) -> Result<Parsed, ParseError> {
     let (bom, rest) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
         Some(rest) => (true, rest),
@@ -72,8 +74,15 @@ pub(crate) fn decode_and_parse(
             (text.into_owned(), Encoding::Windows1252)
         }
     };
-    let mut parsed = parse(&text)?;
-    parsed.document.bom = bom;
+    if text.len() > Text::MAX_LEN {
+        return Err(ParseError {
+            message: "files larger than 4 GiB are not supported".into(),
+            line: 1,
+            column: 1,
+        });
+    }
+    let (_, text) = split_bom(text);
+    let mut parsed = parse(bom, text)?;
     parsed.document.encoding = encoding;
     if encoding == Encoding::Windows1252 {
         parsed.warnings.insert(
@@ -90,11 +99,22 @@ pub(crate) fn decode_and_parse(
 
 /// Parses text.  A leading BOM character, if any, is recorded and stripped.
 pub fn parse_str(text: &str) -> Result<Parsed, ParseError> {
-    let (bom, text) = match text.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
+    let (bom, source) = split_bom(text.to_string());
+    parse_source(bom, source)
+}
+
+/// Splits off a leading BOM character.
+pub(crate) fn split_bom(text: String) -> (bool, Text) {
+    let bom = text.starts_with('\u{feff}');
+    let text = Text::from(text);
+    let start = if bom { '\u{feff}'.len_utf8() } else { 0 };
+    (bom, text.slice(start..text.len()))
+}
+
+fn parse_source(bom: bool, source: Text) -> Result<Parsed, ParseError> {
+    let text = source.as_str();
     let mut p = Parser {
+        source: &source,
         src: text,
         pos: 0,
         warnings: Vec::new(),
@@ -113,7 +133,7 @@ pub fn parse_str(text: &str) -> Result<Parsed, ParseError> {
     Ok(Parsed {
         document,
         warnings: p.warnings,
-        source: text.to_string(),
+        source,
     })
 }
 
@@ -207,6 +227,9 @@ fn op_at(s: &[u8]) -> Option<(Operator, usize)> {
 pub const MAX_DEPTH: usize = 1000;
 
 struct Parser<'a> {
+    /// The whole text; the strings in the tree are parts of it.
+    source: &'a Text,
+    /// The same text as `source`.
     src: &'a str,
     pos: usize,
     warnings: Vec<Warning>,
@@ -239,7 +262,7 @@ impl<'a> Parser<'a> {
 
     /// Consumes whitespace and comments.  At the top level a stray `}` is
     /// consumed too, as part of the trivia.
-    fn trivia(&mut self, top_level: bool) -> String {
+    fn trivia(&mut self, top_level: bool) -> Text {
         let start = self.pos;
         let b = self.bytes();
         loop {
@@ -260,20 +283,20 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        self.src[start..self.pos].to_string()
+        self.source.slice(start..self.pos)
     }
 
     /// Consumes a trailing comment on the same line (`  # ...`), not
     /// including the newline.  Returns an empty string, consuming nothing,
     /// when there is no such comment.
-    fn trailing_comment(&mut self) -> String {
+    fn trailing_comment(&mut self) -> Text {
         let b = self.bytes();
         let mut i = self.pos;
         while matches!(b.get(i), Some(b' ' | b'\t')) {
             i += 1;
         }
         if b.get(i) != Some(&b'#') {
-            return String::new();
+            return Text::new();
         }
         while let Some(&c) = b.get(i) {
             if c == b'\n' {
@@ -285,7 +308,7 @@ impl<'a> Parser<'a> {
         if i > self.pos && b.get(i) == Some(&b'\n') && b[i - 1] == b'\r' {
             i -= 1;
         }
-        let s = self.src[self.pos..i].to_string();
+        let s = self.source.slice(self.pos..i);
         self.pos = i;
         s
     }
@@ -324,12 +347,12 @@ impl<'a> Parser<'a> {
     fn scalar(&mut self, tok: Tok) -> Scalar {
         match tok {
             Tok::Bare(n) => {
-                let s = Scalar::bare(&self.src[self.pos..self.pos + n]);
+                let s = Scalar::bare(self.source.slice(self.pos..self.pos + n));
                 self.pos += n;
                 s
             }
             Tok::Quoted(n) => {
-                let s = Scalar::quoted(&self.src[self.pos + 1..self.pos + n - 1]);
+                let s = Scalar::quoted(self.source.slice(self.pos + 1..self.pos + n - 1));
                 self.pos += n;
                 s
             }
@@ -340,7 +363,7 @@ impl<'a> Parser<'a> {
     /// Parses statements until `}` (when nested) or the end of the file.
     /// Returns the entries, the trivia before the end, and whether a closing
     /// `}` was consumed.
-    fn parse_entries(&mut self, top_level: bool) -> Result<(Vec<Entry>, String, bool), ParseError> {
+    fn parse_entries(&mut self, top_level: bool) -> Result<(Vec<Entry>, Text, bool), ParseError> {
         let mut entries = Vec::new();
         loop {
             let before = self.trivia(top_level);
@@ -386,7 +409,7 @@ impl<'a> Parser<'a> {
                                 scalar,
                                 after_key: Some(after_key),
                                 op: Operator::Implicit,
-                                after_op: Some(String::new()),
+                                after_op: Some(Text::new()),
                                 version: None,
                             };
                             (Some(key), self.block(at)?)
@@ -423,11 +446,11 @@ impl<'a> Parser<'a> {
                         let Value::Block(block) = self.block(self.pos)? else {
                             unreachable!()
                         };
-                        return Ok(Value::Tagged {
+                        return Ok(Value::Tagged(Box::new(Tagged {
                             tag: scalar.text,
                             after_tag: Some(after_tag),
                             block,
-                        });
+                        })));
                     }
                     self.pos = save;
                 }
@@ -504,7 +527,7 @@ mod tests {
                 Operator::EqEq
             ]
         );
-        assert!(matches!(p.document.entries[1].value, Value::Tagged { .. }));
+        assert!(matches!(p.document.entries[1].value, Value::Tagged(_)));
         assert_eq!(
             p.document.entries[2].key.as_ref().unwrap().op,
             Operator::Implicit
@@ -573,10 +596,10 @@ mod tests {
             panic!()
         };
         assert_eq!((a.entries.len(), a.entries.capacity()), (1, 1));
-        let Value::Tagged { block, .. } = &top[1].value else {
+        let Value::Tagged(t) = &top[1].value else {
             panic!()
         };
-        assert_eq!((block.entries.len(), block.entries.capacity()), (3, 3));
+        assert_eq!((t.block.entries.len(), t.block.entries.capacity()), (3, 3));
     }
 
     #[test]

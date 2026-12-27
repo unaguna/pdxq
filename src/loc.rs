@@ -16,8 +16,9 @@
 //! Every byte is kept in the trivia, so [`write_document`] reproduces the
 //! file exactly.
 
-use crate::cst::{Block, Document, Encoding, Entry, Format, Key, Operator, Scalar, Value};
-use crate::parser::{ParseError, Parsed, Warning, decode_and_parse, detect_newline};
+use crate::cst::{Block, Document, Encoding, Entry, Format, Key, Operator, Scalar, Text, Value};
+use crate::parser::{ParseError, Parsed, Warning, decode_and_parse, detect_newline, split_bom};
+use std::ops::Range;
 use std::path::Path;
 
 /// Whether a file given by name should be read as localisation: `.yml` or
@@ -78,33 +79,34 @@ fn is_language_key(k: &str) -> bool {
 /// Decodes raw bytes and parses them.  Never fails: lines that are not
 /// entries are kept as trivia and reported as warnings.
 pub fn parse_bytes(bytes: &[u8]) -> Parsed {
-    decode_and_parse(bytes, |t| Ok::<_, ParseError>(parse_str(t)))
+    decode_and_parse(bytes, |bom, t| Ok::<_, ParseError>(parse_source(bom, t)))
         .expect("the localisation parser does not fail")
 }
 
 /// Parses text.  A leading BOM character, if any, is recorded and stripped.
 pub fn parse_str(text: &str) -> Parsed {
-    let (bom, text) = match text.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
+    let (bom, source) = split_bom(text.to_string());
+    parse_source(bom, source)
+}
+
+fn parse_source(bom: bool, source: Text) -> Parsed {
+    let text = source.as_str();
     let mut warnings = Vec::new();
     let mut top: Vec<Entry> = Vec::new();
     // Index in `top` of the language header that texts go into.
     let mut header: Option<usize> = None;
-    // Trivia since the end of the last entry.
-    let mut pending = String::new();
+    // Where the trivia since the end of the last entry starts.
+    let mut pending = 0;
 
     let mut start = 0;
     for (no, raw) in text.split_inclusive('\n').enumerate() {
         let line_no = no + 1;
         let offset = start;
         start += raw.len();
-        let (content, term) = split_terminator(raw);
+        let content = strip_terminator(raw);
         let indent_len = content.len() - content.trim_start_matches([' ', '\t']).len();
         let (indent, body) = content.split_at(indent_len);
         if body.is_empty() || body.starts_with('#') {
-            pending.push_str(raw);
             continue;
         }
         let warn = |warnings: &mut Vec<Warning>, msg: &str| {
@@ -114,38 +116,36 @@ pub fn parse_str(text: &str) -> Parsed {
                 column: indent.chars().count() + 1,
             })
         };
+        let body_start = offset + indent_len;
         let Some(line) = parse_line(body) else {
             warn(&mut warnings, "not a localisation entry; ignored");
-            pending.push_str(raw);
             continue;
         };
-        let before = std::mem::take(&mut pending) + indent;
+        let part = |r: Range<usize>| source.slice(body_start + r.start..body_start + r.end);
+        let before = source.slice(pending..body_start);
         let key = |version, after_op| Key {
-            scalar: Scalar::bare(line.key),
-            after_key: Some(String::new()),
+            scalar: Scalar::bare(part(line.key.clone())),
+            after_key: Some(Text::new()),
             op: Operator::Eq,
             after_op: Some(after_op),
             version,
         };
         match line.value {
             None => {
-                if line.version.is_some() || !is_language_key(line.key) {
+                if line.version.is_some() || !is_language_key(&body[line.key.clone()]) {
                     warn(&mut warnings, "entry without text; ignored");
-                    pending = before;
-                    pending.push_str(body);
-                    pending.push_str(term);
                     continue;
                 }
                 top.push(Entry {
                     before: Some(before),
-                    key: Some(key(None, String::new())),
+                    key: Some(key(None, Text::new())),
                     value: Value::Block(Block {
                         entries: Vec::new(),
-                        close: Some(String::new()),
+                        close: Some(Text::new()),
                         closed: true,
                     }),
-                    after: Some(line.after.to_string()),
-                    offset: offset + indent_len,
+                    after: Some(part(line.after)),
+                    offset: body_start,
                 });
                 header = Some(top.len() - 1);
             }
@@ -155,13 +155,13 @@ pub fn parse_str(text: &str) -> Parsed {
                 }
                 let entry = Entry {
                     before: Some(before),
-                    key: Some(key(
-                        line.version.map(str::to_owned),
-                        line.after_op.to_string(),
-                    )),
-                    value: Value::Scalar(value.scalar),
-                    after: Some(line.after.to_string()),
-                    offset: offset + indent_len,
+                    key: Some(key(line.version.map(part), part(line.after_op))),
+                    value: Value::Scalar(Scalar {
+                        text: part(value.text),
+                        quoted: value.quoted,
+                    }),
+                    after: Some(part(line.after)),
+                    offset: body_start,
                 };
                 match header {
                     Some(h) => match &mut top[h].value {
@@ -178,7 +178,7 @@ pub fn parse_str(text: &str) -> Parsed {
                 }
             }
         }
-        pending.push_str(term);
+        pending = offset + content.len();
     }
 
     let document = Document {
@@ -188,104 +188,95 @@ pub fn parse_str(text: &str) -> Parsed {
         newline: detect_newline(text).to_string(),
         indent: " ".into(),
         entries: top,
-        end: Some(pending),
+        end: Some(source.slice(pending..source.len())),
     };
     Parsed {
         document,
         warnings,
-        source: text.to_string(),
+        source,
     }
 }
 
-fn split_terminator(raw: &str) -> (&str, &str) {
-    if let Some(c) = raw.strip_suffix("\r\n") {
-        (c, "\r\n")
-    } else if let Some(c) = raw.strip_suffix('\n') {
-        (c, "\n")
-    } else {
-        (raw, "")
+fn strip_terminator(raw: &str) -> &str {
+    match raw.strip_suffix('\n') {
+        Some(line) => line.strip_suffix('\r').unwrap_or(line),
+        None => raw,
     }
 }
 
-struct Line<'a> {
-    key: &'a str,
-    version: Option<&'a str>,
-    after_op: &'a str,
+/// The parts of a line, as byte ranges.
+struct Line {
+    key: Range<usize>,
+    version: Option<Range<usize>>,
+    after_op: Range<usize>,
     /// `None` for a line with only `key:`, like a language header.
-    value: Option<Text>,
+    value: Option<LineValue>,
     /// Whitespace and comment after the value (or after the `:` of a header).
-    after: &'a str,
+    after: Range<usize>,
 }
 
-struct Text {
-    scalar: Scalar,
+struct LineValue {
+    text: Range<usize>,
+    quoted: bool,
     closed: bool,
 }
 
 /// Parses `KEY:0 "text" # comment` (without the indentation).
-fn parse_line(body: &str) -> Option<Line<'_>> {
+fn parse_line(body: &str) -> Option<Line> {
     let key_len = body
         .find(|c: char| c == ':' || c == '"' || c == '#' || c.is_whitespace())
         .unwrap_or(body.len());
     if key_len == 0 || !body[key_len..].starts_with(':') {
         return None;
     }
-    let key = &body[..key_len];
-    let rest = &body[key_len + 1..];
-    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let version = (digits > 0).then(|| &rest[..digits]);
-    let rest = &rest[digits..];
-    let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    let (after_op, rest) = rest.split_at(ws);
+    // The end of the characters in `set` that start at `from`.
+    let skip = |from: usize, set: &[char]| body.len() - body[from..].trim_start_matches(set).len();
+    let digits = key_len + 1;
+    let digits_end = skip(digits, &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    let version = (digits_end > digits).then_some(digits..digits_end);
+    let start = skip(digits_end, &[' ', '\t']);
+    let rest = &body[start..];
     if rest.is_empty() || rest.starts_with('#') {
         return Some(Line {
-            key,
+            key: 0..key_len,
             version,
-            after_op: "",
+            after_op: digits_end..digits_end,
             value: None,
-            after: &body[key_len + 1 + digits..],
+            after: digits_end..body.len(),
         });
     }
-    if version.is_none() && ws == 0 && !rest.starts_with('"') {
+    if version.is_none() && start == digits_end && !rest.starts_with('"') {
         // `foo:bar` is not an entry.
         return None;
     }
-    let (value, after) = if let Some(inner) = rest.strip_prefix('"') {
-        match closing_quote(inner) {
-            Some(end) => (
-                Text {
-                    scalar: Scalar::quoted(&inner[..end]),
-                    closed: true,
-                },
-                &inner[end + 1..],
-            ),
-            None => {
-                let (text, after) = split_comment(rest);
-                (
-                    Text {
-                        scalar: Scalar::bare(text),
-                        closed: false,
-                    },
-                    after,
-                )
-            }
-        }
-    } else {
-        let (text, after) = split_comment(rest);
-        (
-            Text {
-                scalar: Scalar::bare(text),
+    let quoted_len = rest.strip_prefix('"').and_then(closing_quote);
+    let (value, after) = match quoted_len {
+        Some(len) => {
+            let text = start + 1..start + 1 + len;
+            let after = text.end + 1;
+            let value = LineValue {
+                text,
+                quoted: true,
                 closed: true,
-            },
-            after,
-        )
+            };
+            (value, after)
+        }
+        None => {
+            let end = start + unquoted_len(rest);
+            let value = LineValue {
+                text: start..end,
+                quoted: false,
+                closed: !rest.starts_with('"'),
+            };
+            (value, end)
+        }
     };
     Some(Line {
-        key,
+        key: 0..key_len,
         version,
-        after_op,
+        after_op: digits_end..start,
         value: Some(value),
-        after,
+        after: after..body.len(),
     })
 }
 
@@ -300,8 +291,8 @@ fn closing_quote(inner: &str) -> Option<usize> {
     })
 }
 
-/// Splits an unquoted value from the whitespace and comment after it.
-fn split_comment(s: &str) -> (&str, &str) {
+/// The length of an unquoted value, without the whitespace and comment after it.
+fn unquoted_len(s: &str) -> usize {
     let mut end = s.len();
     let bytes = s.as_bytes();
     for (i, _) in s.match_indices('#') {
@@ -310,8 +301,7 @@ fn split_comment(s: &str) -> (&str, &str) {
             break;
         }
     }
-    let text = s[..end].trim_end_matches([' ', '\t']);
-    (text, &s[text.len()..])
+    s[..end].trim_end_matches([' ', '\t']).len()
 }
 
 /// The text the game shows for a quoted value: `\"` is read as `"`.
@@ -374,9 +364,16 @@ pub fn escape_document(doc: &mut Document) {
 fn map_texts(entries: &mut [Entry], f: &dyn Fn(&str) -> String) {
     for e in entries {
         match &mut e.value {
-            Value::Scalar(s) if s.quoted => s.text = f(&s.text),
+            Value::Scalar(s) if s.quoted => {
+                let new = f(&s.text);
+                // Unchanged text stays a part of the source.
+                if s.text != new {
+                    s.text = new.into();
+                }
+            }
             Value::Scalar(_) => {}
-            Value::Block(b) | Value::Tagged { block: b, .. } => map_texts(&mut b.entries, f),
+            Value::Block(b) => map_texts(&mut b.entries, f),
+            Value::Tagged(t) => map_texts(&mut t.block.entries, f),
         }
     }
 }
@@ -402,7 +399,7 @@ pub fn write_document(doc: &Document) -> String {
 /// language header followed by its texts.
 pub fn entry_to_string(doc: &Document, e: &Entry) -> String {
     let mut e = e.clone();
-    e.before = Some(String::new());
+    e.before = Some(Text::new());
     let mut out = String::new();
     write_entry(&mut out, doc, &e, true, depth_of(&e));
     out
@@ -415,7 +412,7 @@ pub fn block_to_string(doc: &Document, e: &Entry) -> String {
         for (i, c) in b.entries.iter().enumerate() {
             let mut c = c.clone();
             if i == 0 {
-                c.before = Some(String::new());
+                c.before = Some(Text::new());
             }
             write_entry(&mut out, doc, &c, false, 1);
         }
@@ -469,17 +466,20 @@ fn write_entry(out: &mut String, doc: &Document, e: &Entry, first: bool, depth: 
                 out.push_str(a);
             }
         }
-        Value::Block(b) | Value::Tagged { block: b, .. } => {
-            if let Some(a) = &e.after {
-                out.push_str(a);
-            }
-            for c in &b.entries {
-                write_entry(out, doc, c, false, depth + 1);
-            }
-            if let Some(c) = &b.close {
-                out.push_str(c);
-            }
-        }
+        Value::Block(b) => write_block(out, doc, e, b, depth),
+        Value::Tagged(t) => write_block(out, doc, e, &t.block, depth),
+    }
+}
+
+fn write_block(out: &mut String, doc: &Document, e: &Entry, b: &Block, depth: usize) {
+    if let Some(a) = &e.after {
+        out.push_str(a);
+    }
+    for c in &b.entries {
+        write_entry(out, doc, c, false, depth + 1);
+    }
+    if let Some(c) = &b.close {
+        out.push_str(c);
     }
 }
 
@@ -497,9 +497,9 @@ mod tests {
                 let k = e.key.as_ref().unwrap();
                 let Value::Scalar(s) = &e.value else { panic!() };
                 (
-                    k.scalar.text.clone(),
-                    k.version.clone(),
-                    s.text.clone(),
+                    k.scalar.text.to_string(),
+                    k.version.as_ref().map(Text::to_string),
+                    s.text.to_string(),
                     s.quoted,
                 )
             })
