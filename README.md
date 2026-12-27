@@ -4,6 +4,8 @@ Hearts of Iron IV などの Paradox 社ゲームで使われるスクリプト�
 
 HOI4 のファイルを **jq に似たクエリ言語で直接** 検索できます。重複キー、`date > 1939.1.1` のような演算子、エントリの順序をそのまま扱えます。PDX script ⇄ JSON の可逆変換器もあり、既存の [jq](https://jqlang.org/) で編集して書き戻すこともできます。
 
+**ドキュメント：<https://unaguna.github.io/pdxq/>**
+
 ## 特長
 
 - **HOI4 向けのクエリ言語**：`.focus` は重複キーのすべてを順に返します。`op` で演算子（`>` など）を、`line` で行番号を取り出せます。
@@ -37,6 +39,8 @@ pdxq --to-json -c common/ideas | jq -c '...' | pdxq --from-json --write
 ```
 
 ## ドキュメント
+
+[公開サイト](https://unaguna.github.io/pdxq/)では、検索とバージョンの切り替えができます。このリポジトリの中でも読めます。
 
 - [インストール](docs/install.md)
 - [チュートリアル](docs/tutorial.md)
