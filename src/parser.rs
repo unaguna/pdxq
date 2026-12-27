@@ -347,9 +347,15 @@ impl<'a> Parser<'a> {
             let start = self.pos;
             let tok = self.peek()?;
             let (key, value) = match tok {
-                Tok::Eof => return Ok((entries, before, false)),
+                Tok::Eof => {
+                    entries.shrink_to_fit();
+                    return Ok((entries, before, false));
+                }
                 Tok::Close => {
                     self.pos += 1;
+                    // Most blocks hold one or two entries, but a `Vec` starts
+                    // with room for four, and entries are large.
+                    entries.shrink_to_fit();
                     return Ok((entries, before, true));
                 }
                 Tok::Open => (None, self.block(start)?),
@@ -556,6 +562,21 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn entry_lists_have_no_spare_room() {
+        let p = roundtrip("a = { b = { c d } }\ne = rgb { 1 2 3 }");
+        let top = &p.document.entries;
+        assert_eq!((top.len(), top.capacity()), (2, 2));
+        let Value::Block(a) = &top[0].value else {
+            panic!()
+        };
+        assert_eq!((a.entries.len(), a.entries.capacity()), (1, 1));
+        let Value::Tagged { block, .. } = &top[1].value else {
+            panic!()
+        };
+        assert_eq!((block.entries.len(), block.entries.capacity()), (3, 3));
     }
 
     #[test]
