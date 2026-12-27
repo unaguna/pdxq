@@ -95,7 +95,7 @@ pub fn write_document(doc: &Document) -> String {
         };
         w.entry(e, ctx);
     }
-    let end = doc.end.clone().unwrap_or_else(|| w.layout.end(doc));
+    let end = doc.end.clone().unwrap_or_else(|| w.layout.end(doc).into());
     w.trivia(&end);
     w.out
 }
@@ -224,7 +224,10 @@ impl Writer<'_> {
     }
 
     fn entry(&mut self, e: &Entry, ctx: Ctx) {
-        let before = e.before.clone().unwrap_or_else(|| self.layout.before(ctx));
+        let before = e
+            .before
+            .clone()
+            .unwrap_or_else(|| self.layout.before(ctx).into());
         self.trivia(&before);
         if let Some(k) = &e.key {
             self.scalar(&k.scalar);
@@ -238,14 +241,10 @@ impl Writer<'_> {
         match &e.value {
             Value::Scalar(s) => self.scalar(s),
             Value::Block(b) => self.block(b, ctx.depth + 1),
-            Value::Tagged {
-                tag,
-                after_tag,
-                block,
-            } => {
-                self.token(tag);
-                self.trivia(after_tag.as_deref().unwrap_or(self.layout.after_tag()));
-                self.block(block, ctx.depth + 1);
+            Value::Tagged(t) => {
+                self.token(&t.tag);
+                self.trivia(t.after_tag.as_deref().unwrap_or(self.layout.after_tag()));
+                self.block(&t.block, ctx.depth + 1);
             }
         }
         if let Some(after) = &e.after {
@@ -267,7 +266,7 @@ impl Writer<'_> {
         let close = b
             .close
             .clone()
-            .unwrap_or_else(|| self.layout.close(b, depth));
+            .unwrap_or_else(|| self.layout.close(b, depth).into());
         self.trivia(&close);
         if b.closed {
             self.token("}");
@@ -364,15 +363,15 @@ mod tests {
     fn separators_are_inserted() {
         let mut doc = Document::new();
         let mut a = bare("a");
-        a.before = Some(String::new());
+        a.before = Some(Text::new());
         let mut b = bare("b");
-        b.before = Some(String::new());
+        b.before = Some(Text::new());
         b.after = Some(" # c".into());
         let mut d = kv("x!", Value::Scalar(Scalar::bare("y")));
-        d.before = Some(String::new());
-        d.key.as_mut().unwrap().after_key = Some(String::new());
+        d.before = Some(Text::new());
+        d.key.as_mut().unwrap().after_key = Some(Text::new());
         doc.entries = vec![a, b, d];
-        doc.end = Some(String::new());
+        doc.end = Some(Text::new());
         let text = write_document(&doc);
         assert_eq!(text, "a b # c\nx! = y");
     }

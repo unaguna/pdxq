@@ -1,12 +1,13 @@
 //! The table that the `loc` function looks texts up in.
 
 use super::value::{Node, Val};
+use crate::cst::Text;
 use std::collections::HashMap;
 
 /// Localisation texts of one language, by key.
 #[derive(Debug, Default)]
 pub struct LocTable {
-    map: HashMap<String, Node>,
+    map: HashMap<Text, Node>,
     duplicates: usize,
 }
 
@@ -32,7 +33,7 @@ impl LocTable {
             let block = root.child(i);
             for (j, text) in block.children().unwrap_or(&[]).iter().enumerate() {
                 let Some(k) = &text.key else { continue };
-                if self.map.contains_key(&k.scalar.text) {
+                if self.map.contains_key(k.scalar.text.as_str()) {
                     self.duplicates += 1;
                 } else {
                     self.map.insert(k.scalar.text.clone(), block.child(j));

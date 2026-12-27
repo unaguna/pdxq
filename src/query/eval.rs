@@ -960,7 +960,7 @@ fn node_fn(name: &str, input: &Val) -> Outs {
             .map_or(Val::Null, Val::str),
         "quoted" => Val::Bool(node.and_then(Node::scalar).is_some_and(|s| s.quoted)),
         "tag" => match node.and_then(Node::entry).map(|e| &e.value) {
-            Some(crate::cst::Value::Tagged { tag, .. }) => Val::str(tag.as_str()),
+            Some(crate::cst::Value::Tagged(t)) => Val::str(t.tag.as_str()),
             _ => Val::Null,
         },
         "line" => node
