@@ -616,3 +616,228 @@ fn large_integers_are_exact() {
         "[12345678901234567890,12345678901234567891]\n\"array\"\n"
     );
 }
+
+/// Small files that differ in content, length, encoding and line endings, for
+/// the tests of `-s`: text taken from the wrong file cannot go unnoticed.
+struct SlurpFiles {
+    dir: TempDir,
+    files: Vec<String>,
+}
+
+impl SlurpFiles {
+    fn new(name: &str) -> SlurpFiles {
+        let dir = TempDir::new(name);
+        let contents: [(&str, &[u8]); 5] = [
+            (
+                "a.txt",
+                b"# national focuses\nfocus = {\n\tid = GER_a # first\n\tcost = 10\n}\n\
+                  focus = { id = SHARED cost = 3 }\n",
+            ),
+            // BOM, CRLF, indented with spaces.
+            (
+                "b.txt",
+                b"\xEF\xBB\xBF@LONGER_CONSTANT = 7\r\n\r\nfocus = {\r\n    # why\r\n    \
+                  id = \"ENG b\"\r\n    cost = 2.50\r\n    color = rgb { 1 2 3 }\r\n}\r\n\
+                  focus = { id = SHARED cost = 3.0 }\r\n",
+            ),
+            // Windows-1252: the decoded text is longer than the file.
+            (
+                "c.txt",
+                b"focus = { name = \"Caf\xE9\" id = FRA_c cost = 1 }\n",
+            ),
+            // The escapes make the text shorter than in the file.
+            (
+                "d_l_english.yml",
+                b"\xEF\xBB\xBFl_english:\n GER_a:0 \"Say \\\"hi\\\"\\nnow\" # note\n \
+                  FRA_c: \"Caf\xC3\xA9\"\n",
+            ),
+            ("e.txt", b""),
+        ];
+        let files = contents.iter().map(|(n, c)| dir.file(n, c)).collect();
+        SlurpFiles { dir, files }
+    }
+
+    /// Runs a query on all the files, in order.
+    fn run(&self, flags: &[&str], query: &str) -> (String, String, i32) {
+        let mut args = vec!["-q"];
+        args.extend(flags);
+        args.push(query);
+        args.extend(self.files.iter().map(String::as_str));
+        code(&args, b"")
+    }
+
+    /// The output of a query with `-s`, which must succeed.
+    fn slurp(&self, flags: &[&str], query: &str) -> String {
+        let (out, err, c) = self.run(&[&["-s"], flags].concat(), query);
+        assert_eq!((err.as_str(), c), ("", 0), "{query}");
+        out
+    }
+}
+
+#[test]
+fn slurp_keeps_the_files_apart() {
+    let t = SlurpFiles::new("slurp-files");
+    let names: String = t.files.iter().map(|f| format!("{f}\n")).collect();
+    assert_eq!(t.slurp(&["-r"], ".[] | input_filename"), names);
+    assert_eq!(t.slurp(&[], "length, (.[] | length)"), "5\n2\n3\n1\n1\n0\n");
+    assert_eq!(
+        t.slurp(&["-r"], ".[] | ..focus | (.id, .cost)"),
+        "GER_a\n10\nSHARED\n3\nENG b\n2.50\nSHARED\n3.0\nFRA_c\n1\n"
+    );
+    assert_eq!(
+        t.slurp(&["-r"], ".[2].focus.name, .[3].l_english[]"),
+        "Café\nSay \"hi\"\\nnow\nCafé\n"
+    );
+
+    let [a, b, c, ..] = &t.files[..] else {
+        panic!()
+    };
+    assert_eq!(
+        t.slurp(&["--with-location"], ".[] | ..focus | .cost"),
+        format!(
+            "{a}:4: cost = 10\n{a}:6: cost = 3\n{b}:6: cost = 2.50\n\
+             {b}:9: cost = 3.0\n{c}:1: cost = 1\n"
+        )
+    );
+}
+
+#[test]
+fn slurp_compares_across_files() {
+    let t = SlurpFiles::new("slurp-compare");
+    assert_eq!(
+        t.slurp(
+            &[],
+            "[.[] | ..focus] | group_by(.id)[] | select(length > 1) | .[]"
+        ),
+        "focus = { id = SHARED cost = 3 }\nfocus = { id = SHARED cost = 3.0 }\n"
+    );
+    assert_eq!(
+        t.slurp(&["-r"], "[.[] | ..focus | .id] | unique | .[]"),
+        "ENG b\nFRA_c\nGER_a\nSHARED\n"
+    );
+    // Numbers are sorted by value, and equal ones stay in input order.
+    assert_eq!(
+        t.slurp(&["-r"], "[.[] | ..focus] | sort_by(.cost) | .[] | .cost"),
+        "1\n2.50\n3\n3.0\n10\n"
+    );
+    assert_eq!(
+        t.slurp(
+            &[],
+            ".[0].focus[1].id == .[1].focus[1].id, .[0].focus[0].id == .[1].focus[0].id"
+        ),
+        "true\nfalse\n"
+    );
+    // A script file against the text of a localisation file.
+    assert_eq!(
+        t.slurp(&[], ".[2].focus.name == .[3].l_english.FRA_c"),
+        "true\n"
+    );
+}
+
+#[test]
+fn slurp_output_formats() {
+    let t = SlurpFiles::new("slurp-output");
+    // Comments, blank lines, quotes and each file's own indentation are kept.
+    // The empty file gives the empty line at the end.
+    assert_eq!(
+        t.slurp(&[], ".[]"),
+        "# national focuses\nfocus = {\n\tid = GER_a # first\n\tcost = 10\n}\n\
+         focus = { id = SHARED cost = 3 }\n\
+         @LONGER_CONSTANT = 7\n\nfocus = {\n    # why\n    id = \"ENG b\"\n    \
+         cost = 2.50\n    color = rgb { 1 2 3 }\n}\nfocus = { id = SHARED cost = 3.0 }\n\
+         focus = { name = \"Café\" id = FRA_c cost = 1 }\n\
+         l_english:\n GER_a:0 \"Say \\\"hi\\\"\\nnow\" # note\n FRA_c: \"Café\"\n\n"
+    );
+
+    let out = t.slurp(&["-j", "-c", "--with-location"], ".[] | ..focus | .id");
+    let got: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let id = |file: usize, line: u32, value: &str| {
+        serde_json::json!({
+            "key": "id", "op": "=", "value": value, "line": line, "path": t.files[file]
+        })
+    };
+    let mut quoted = id(1, 5, "ENG b");
+    quoted["quoted"] = true.into();
+    assert_eq!(
+        got,
+        [
+            id(0, 3, "GER_a"),
+            id(0, 6, "SHARED"),
+            quoted,
+            id(1, 9, "SHARED"),
+            id(2, 1, "FRA_c"),
+        ]
+    );
+}
+
+#[test]
+fn slurp_gives_the_same_results_as_file_by_file() {
+    let t = SlurpFiles::new("slurp-same");
+    for flags in [
+        &[][..],
+        &["-r"],
+        &["-j", "-c"],
+        &["-j", "-c", "--with-location"],
+        &["--with-location"],
+    ] {
+        for query in [
+            ".",
+            ".[]",
+            "..focus",
+            "..focus | (.id, .cost, .color)",
+            ".[] | key",
+            ".l_english[]?",
+        ] {
+            let (each, err, c) = t.run(flags, query);
+            assert_eq!((err.as_str(), c), ("", 0), "{flags:?} {query}");
+            let all = t.slurp(flags, &format!(".[] | ({query})"));
+            assert!(!all.is_empty(), "{flags:?} {query}");
+            assert_eq!(all, each, "{flags:?} {query}");
+        }
+    }
+}
+
+#[test]
+fn slurp_with_errors() {
+    let t = SlurpFiles::new("slurp-errors");
+    let [a, b, ..] = &t.files[..] else { panic!() };
+
+    // A file that cannot be parsed is reported and left out of the array.
+    let bad = t.dir.file("bad.txt", b"x = {\n b =\n}");
+    let (out, err, c) = code(&["-s", "-r", ".[] | input_filename", a, &bad, b], b"");
+    assert_eq!((out, c), (format!("{a}\n{b}\n"), 2));
+    assert!(err.starts_with(&format!("pdxq: {bad}:3:1: ")), "{err}");
+
+    // There is only one run, so a runtime error discards the results of all
+    // files; without -s only those of the file with the error are lost.
+    let word = t.dir.file("word.txt", b"focus = {\n\tcost = @X\n}\n");
+    let (out, err, c) = code(&["-s", "-r", ".[] | ..focus | .cost + 1", a, &word, b], b"");
+    assert_eq!((out.as_str(), c), ("", 5));
+    assert!(
+        err.starts_with(&format!("pdxq: error ({word}:2): ")),
+        "{err}"
+    );
+    let (out, _, c) = code(&["-r", "..focus | .cost + 1", a, &word, b], b"");
+    assert_eq!((out.as_str(), c), ("11\n4\n3.5\n4\n", 5));
+
+    // The array itself has no keys.
+    let (out, err, c) = code(&["-s", ".focus", a, b], b"");
+    assert_eq!((out.as_str(), c), ("", 5));
+    assert!(err.contains("array"), "{err}");
+}
+
+#[test]
+fn slurp_reads_directories_and_stdin() {
+    let t = SlurpFiles::new("slurp-inputs");
+    let dir = t.dir.path("");
+    let (out, _, c) = code(&["-s", "-q", "-r", "length, (.[] | ..id)", &dir], b"");
+    assert_eq!(
+        (out.as_str(), c),
+        ("5\nGER_a\nSHARED\nENG b\nSHARED\nFRA_c\n", 0)
+    );
+    let (out, _, c) = code(&["-s", "-r", "length, .[0].a"], b"a = b");
+    assert_eq!((out.as_str(), c), ("1\nb\n", 0));
+}
