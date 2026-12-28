@@ -458,9 +458,11 @@
                   
   <section id="id1">
 <span id="インストール"></span><h1>インストール<a class="headerlink" href="#id1" title="Link to this heading">#</a></h1>
+<p>ビルド済みのファイルをダウンロードして置く方法をお勧めします。置いたファイル以外は何も変更しないので、アンインストールも簡単です。</p>
 <section id="id2">
-<span id="ビルド済みのファイルを使う"></span><h2>ビルド済みのファイルを使う<a class="headerlink" href="#id2" title="Link to this heading">#</a></h2>
-<p><a class="reference external" href="https://github.com/unaguna/pdxq/releases">リリースページ</a>から、お使いの環境のファイルをダウンロードして展開し、中の <code class="docutils literal notranslate"><span class="pre">pdxq</span></code>（Windows では <code class="docutils literal notranslate"><span class="pre">pdxq.exe</span></code>）を <code class="docutils literal notranslate"><span class="pre">PATH</span></code> の通ったフォルダーに置きます。</p>
+<span id="ダウンロードして置くお勧め"></span><h2>ダウンロードして置く（お勧め）<a class="headerlink" href="#id2" title="Link to this heading">#</a></h2>
+<ol class="arabic">
+<li><p><a class="reference external" href="https://github.com/unaguna/pdxq/releases/latest">リリースページ</a>から、お使いの環境のファイルをダウンロードします。</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>環境</p></th>
@@ -486,21 +488,45 @@
 </tbody>
 </table>
 </div>
-</section>
-<section id="id3">
-<span id="ソースからビルドする"></span><h2>ソースからビルドする<a class="headerlink" href="#id3" title="Link to this heading">#</a></h2>
-<p>Rust 1.88 以降が必要です。</p>
-<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>cargo<span class="w"> </span>install<span class="w"> </span>--git<span class="w"> </span>https://github.com/unaguna/pdxq
-</pre></div>
-</div>
-</section>
-<section id="id4">
-<span id="確認する"></span><h2>確認する<a class="headerlink" href="#id4" title="Link to this heading">#</a></h2>
-<p>バージョンが表示されれば、使える状態です。</p>
+</li>
+<li><p>展開して、中の <code class="docutils literal notranslate"><span class="pre">pdxq</span></code>（Windows では <code class="docutils literal notranslate"><span class="pre">pdxq.exe</span></code>）を <code class="docutils literal notranslate"><span class="pre">PATH</span></code> の通ったフォルダーに置きます。</p></li>
+<li><p>ターミナルを開き、バージョンが表示されることを確かめます。</p>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>pdxq<span class="w"> </span>--version
 </pre></div>
 </div>
-<p>次は<a class="reference internal" href="tutorial.html"><span class="std std-doc">チュートリアル</span></a>に進んでください。</p>
+</li>
+</ol>
+<p>macOS で、開発元を確認できないという警告が出て実行できないときは、置いたファイルに対して次のコマンドを実行します。</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>xattr<span class="w"> </span>-d<span class="w"> </span>com.apple.quarantine<span class="w"> </span>/path/to/pdxq
+</pre></div>
+</div>
+<p>更新するときは、新しいファイルで上書きします。アンインストールするときは、置いたファイルを削除します。</p>
+<p>使えるようになったら、<a class="reference internal" href="tutorial.html"><span class="std std-doc">チュートリアル</span></a>に進んでください。</p>
+</section>
+<section id="id3">
+<span id="その他の方法"></span><h2>その他の方法<a class="headerlink" href="#id3" title="Link to this heading">#</a></h2>
+<section id="id4">
+<span id="インストールスクリプトを使う"></span><h3>インストールスクリプトを使う<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
+<p>ダウンロードから <code class="docutils literal notranslate"><span class="pre">PATH</span></code> の設定までを、コマンド 1 つで済ませます。</p>
+<p>Windows（PowerShell）：</p>
+<div class="highlight-powershell notranslate"><div class="highlight"><pre><span></span><span class="n">powershell</span> <span class="n">-ExecutionPolicy</span> <span class="n">Bypass</span> <span class="n">-c</span> <span class="s2">"irm https://github.com/unaguna/pdxq/releases/latest/download/pdxq-installer.ps1 | iex"</span>
+</pre></div>
+</div>
+<p>macOS、Linux：</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>--proto<span class="w"> </span><span class="s1">'=https'</span><span class="w"> </span>--tlsv1.2<span class="w"> </span>-LsSf<span class="w"> </span>https://github.com/unaguna/pdxq/releases/latest/download/pdxq-installer.sh<span class="w"> </span><span class="p">|</span><span class="w"> </span>sh
+</pre></div>
+</div>
+<p>ホームフォルダーの <code class="docutils literal notranslate"><span class="pre">.cargo/bin</span></code>（環境変数 <code class="docutils literal notranslate"><span class="pre">CARGO_HOME</span></code> があれば、その中の <code class="docutils literal notranslate"><span class="pre">bin</span></code>）に <code class="docutils literal notranslate"><span class="pre">pdxq</span></code> を置き、このフォルダーが <code class="docutils literal notranslate"><span class="pre">PATH</span></code> になければ追加します。<code class="docutils literal notranslate"><span class="pre">PATH</span></code> の追加には、Windows ではユーザー環境変数を、macOS と Linux では <code class="docutils literal notranslate"><span class="pre">.profile</span></code> や <code class="docutils literal notranslate"><span class="pre">.zshrc</span></code> などのシェルの設定ファイルを書き換えます。</p>
+<p>アンインストール用のコマンドはありません。置かれた <code class="docutils literal notranslate"><span class="pre">pdxq</span></code> を削除してください。追加された <code class="docutils literal notranslate"><span class="pre">PATH</span></code> の設定は残ります。同じフォルダーは Rust のツールも使うので、設定を消すのは、ほかに使っているものがないときだけにしてください。</p>
+</section>
+<section id="cargo">
+<span id="cargo-でインストールする"></span><h3>cargo でインストールする<a class="headerlink" href="#cargo" title="Link to this heading">#</a></h3>
+<p>ソースからビルドします。Rust 1.88 以降が必要です。</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>cargo<span class="w"> </span>install<span class="w"> </span>--git<span class="w"> </span>https://github.com/unaguna/pdxq
+</pre></div>
+</div>
+<p>アンインストールするときは、<code class="docutils literal notranslate"><span class="pre">cargo</span> <span class="pre">uninstall</span> <span class="pre">pdxq</span></code> を実行します。</p>
+</section>
 </section>
 </section>
 
@@ -551,9 +577,12 @@
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id2">ビルド済みのファイルを使う</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id3">ソースからビルドする</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id4">確認する</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id2">ダウンロードして置く（お勧め）</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id3">その他の方法</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id4">インストールスクリプトを使う</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cargo">cargo でインストールする</a></li>
+</ul>
+</li>
 </ul>
   </nav></div>
 
