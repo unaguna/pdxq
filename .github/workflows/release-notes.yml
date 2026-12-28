@@ -1,0 +1,31 @@
+# Rewrites the installation part of the release notes that dist wrote, so that
+# it recommends the same method as README.md and docs/install.md.
+# release.yml calls this after the release is created (post-announce-jobs in
+# dist-workspace.toml).
+name: Release notes
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The output of "dist plan", as JSON
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  rewrite:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ fromJson(inputs.plan).announcement_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/old.md"
+          python3 .github/release_notes.py "$TAG" < "$RUNNER_TEMP/old.md" > "$RUNNER_TEMP/new.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/new.md"

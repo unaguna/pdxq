@@ -16,11 +16,9 @@ HOI4 のファイルを **jq に似たクエリ言語で直接** 検索できま
 
 ## インストール
 
-[リリースページ](https://github.com/unaguna/pdxq/releases)のビルド済みファイルを使うか、ソースからビルドします（Rust 1.88 以降が必要です）。
+[リリースページ](https://github.com/unaguna/pdxq/releases/latest)から、お使いの環境のファイル（Windows は `.zip`、macOS と Linux は `.tar.xz`）をダウンロードして展開し、中の `pdxq`（Windows では `pdxq.exe`）を `PATH` の通ったフォルダーに置きます。アンインストールするときは、そのファイルを削除します。
 
-```sh
-cargo install --git https://github.com/unaguna/pdxq
-```
+環境ごとのファイル名と、その他の方法（インストールスクリプト、`cargo install`）は、[インストール](docs/install.md)を見てください。
 
 ## 使い方
 

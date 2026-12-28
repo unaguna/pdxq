@@ -13,3 +13,6 @@ installers = ["shell", "powershell"]
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # Where to host releases
 hosting = "github"
+# Rewrite the installation part of the release notes (release-notes.yml)
+post-announce-jobs = ["./release-notes"]
+github-custom-job-permissions = { "release-notes" = { contents = "write" } }
