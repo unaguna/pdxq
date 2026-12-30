@@ -493,22 +493,25 @@ pdxq<span class="w"> </span><span class="o">[</span>オプション<span class="
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-s</span></code>, <code class="docutils literal notranslate"><span class="pre">--slurp</span></code></p></td>
 <td><p>全ファイルの配列を入力にして 1 回だけ実行する</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--arg</span> <span class="pre">名前</span> <span class="pre">値</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--ignore-case</span></code></p></td>
+<td><p>キーの大文字と小文字を区別しない（<a class="reference internal" href="#id3">詳細</a>）</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--arg</span> <span class="pre">名前</span> <span class="pre">値</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">$名前</span></code> に文字列を設定する</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--loc</span> <span class="pre">パス</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--loc</span> <span class="pre">パス</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">loc</span></code> で使う localisation を読み込む（ファイルかディレクトリ。複数指定可）</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--lang</span> <span class="pre">言語</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--lang</span> <span class="pre">言語</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">--loc</span></code> で読む言語（既定は <code class="docutils literal notranslate"><span class="pre">english</span></code>）</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-f</span> <span class="pre">ファイル</span></code>, <code class="docutils literal notranslate"><span class="pre">--from-file</span> <span class="pre">ファイル</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-f</span> <span class="pre">ファイル</span></code>, <code class="docutils literal notranslate"><span class="pre">--from-file</span> <span class="pre">ファイル</span></code></p></td>
 <td><p>クエリをファイルから読む。このとき位置引数はすべて入力ファイルになる</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-o</span> <span class="pre">ファイル</span></code>, <code class="docutils literal notranslate"><span class="pre">--output</span> <span class="pre">ファイル</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-o</span> <span class="pre">ファイル</span></code>, <code class="docutils literal notranslate"><span class="pre">--output</span> <span class="pre">ファイル</span></code></p></td>
 <td><p>標準出力の代わりにファイルへ書き出す（<a class="reference internal" href="#o">詳細</a>）</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-q</span></code>, <code class="docutils literal notranslate"><span class="pre">--quiet</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-q</span></code>, <code class="docutils literal notranslate"><span class="pre">--quiet</span></code></p></td>
 <td><p>パーサーの警告を表示しない</p></td>
 </tr>
 </tbody>
@@ -520,6 +523,19 @@ pdxq<span class="w"> </span><span class="o">[</span>オプション<span class="
 pdxq: error (q.txt:12): cannot add string "@X" and number 1
 </pre></div>
 </div>
+</section>
+<section id="id3">
+<span id="キーの大文字と小文字を区別しない"></span><h2>キーの大文字と小文字を区別しない<a class="headerlink" href="#id3" title="Link to this heading">#</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">spriteType</span></code> と <code class="docutils literal notranslate"><span class="pre">SpriteType</span></code> のように、同じ意味のキーの表記がファイルの中で混ざっているときに使います。</p>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span>pdxq<span class="w"> </span>--ignore-case<span class="w"> </span>-r<span class="w"> </span><span class="s1">'..spriteType.name'</span><span class="w"> </span>interface/
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">.foo</span></code>、<code class="docutils literal notranslate"><span class="pre">..foo</span></code>、<code class="docutils literal notranslate"><span class="pre">.[&quot;foo&quot;]</span></code>、<code class="docutils literal notranslate"><span class="pre">has(&quot;foo&quot;)</span></code> のキーの照合に効きます。<code class="docutils literal notranslate"><span class="pre">.foo[0]</span></code> は、表記の違うものも合わせて順番を数えます。</p></li>
+<li><p>値の比較（<code class="docutils literal notranslate"><span class="pre">.id</span> <span class="pre">==</span> <span class="pre">&quot;GER_a&quot;</span></code> や <code class="docutils literal notranslate"><span class="pre">key</span> <span class="pre">==</span> <span class="pre">&quot;spriteType&quot;</span></code>）と、<code class="docutils literal notranslate"><span class="pre">loc</span></code> で引くキーは区別したままです。</p></li>
+<li><p>出力と、<code class="docutils literal notranslate"><span class="pre">key</span></code> <code class="docutils literal notranslate"><span class="pre">keys</span></code> の結果は、ファイルに書かれたとおりの表記です。</p></li>
+<li><p>区別しないのは英字（A〜Z）だけです。</p></li>
+</ul>
 </section>
 <section id="o">
 <span id="ファイルに書き出す-o"></span><h2>ファイルに書き出す（-o）<a class="headerlink" href="#o" title="Link to this heading">#</a></h2>
@@ -608,6 +624,7 @@ pdxq --arg id GER <span class="s2">"..focus | select(.id == $id)"</span> common/
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id2">オプションと出力</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id3">キーの大文字と小文字を区別しない</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#o">ファイルに書き出す（-o）</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#f">クエリをファイルから読む（-f）</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#windows">Windows でクエリを渡すとき</a></li>
