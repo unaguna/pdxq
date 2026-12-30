@@ -501,6 +501,20 @@ pdxq<span class="w"> </span>-s<span class="w"> </span>-r<span class="w"> </span>
 </pre></div>
 </div>
 </section>
+<section id="json">
+<span id="表や-json-に書き出す"></span><h2>表や JSON に書き出す<a class="headerlink" href="#json" title="Link to this heading">#</a></h2>
+<div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="c1"># フォーカスの ID・座標・コストの CSV（Excel などで開ける。項目がなければ空欄）</span>
+pdxq<span class="w"> </span>-r<span class="w"> </span><span class="s1">'..focus | {id, x, y, cost} | @csv'</span><span class="w"> </span>common/national_focus/germany.txt<span class="w"> </span>-o<span class="w"> </span>focus.csv
+
+<span class="c1"># 表示名も付けたタブ区切りの表</span>
+pdxq<span class="w"> </span>--loc<span class="w"> </span>localisation/<span class="w"> </span>-r<span class="w"> </span><span class="s1">'..focus | {id, name: .id | loc} | @tsv'</span><span class="w"> </span>common/national_focus/
+
+<span class="c1"># 必要な項目だけの JSON（1 行に 1 件）</span>
+pdxq<span class="w"> </span>-j<span class="w"> </span>-c<span class="w"> </span><span class="s1">'..focus | {id, cost}'</span><span class="w"> </span>common/national_focus/
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">{</span> <span class="pre">}</span></code> と <code class="docutils literal notranslate"><span class="pre">&#64;csv</span></code> の詳しい説明は<a class="reference internal" href="query.html#id3"><span class="std std-ref">クエリ言語</span></a>にあります。</p>
+</section>
 <section id="id5">
 <span id="間違いを見つける"></span><h2>間違いを見つける<a class="headerlink" href="#id5" title="Link to this heading">#</a></h2>
 <div class="highlight-sh notranslate"><div class="highlight"><pre><span></span><span class="c1"># 複数のファイルにまたがって重複しているフォーカスの ID</span>
@@ -585,6 +599,7 @@ pdxq<span class="w"> </span>--to-json<span class="w"> </span>-c<span class="w"> 
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id2">フォーカスを調べる</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id3">使われている場所を探す</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id4">集計する</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#json">表や JSON に書き出す</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id5">間違いを見つける</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id6">表示名を使う</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#id7">まとめて書き換える</a></li>
