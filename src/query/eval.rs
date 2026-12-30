@@ -3,6 +3,7 @@
 use super::loc_table::LocTable;
 use super::parser::{Ast, BinOp, InterpPart};
 use super::value::{Atom, Node, Val, compare, equal, fmt_num, total_order};
+use crate::cst::Entry;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -55,11 +56,12 @@ impl RunError {
 type R<T> = Result<T, RunError>;
 type Outs = R<Vec<Val>>;
 
-/// Variables, and the localisation table for `loc`.
+/// Variables, the localisation table for `loc`, and options.
 #[derive(Clone, Default)]
 pub struct Env {
     vars: Vars,
     loc: Option<Rc<LocTable>>,
+    ignore_case: bool,
 }
 
 /// A persistent linked list, so closures can share it.
@@ -71,15 +73,32 @@ impl Env {
         Env {
             vars: Vars(Some(Rc::new((name.to_string(), v, self.vars.clone())))),
             loc: self.loc.clone(),
+            ignore_case: self.ignore_case,
         }
     }
 
     /// Sets the table that `loc` looks texts up in.
     pub fn with_loc(&self, table: LocTable) -> Env {
         Env {
-            vars: self.vars.clone(),
             loc: Some(Rc::new(table)),
+            ..self.clone()
         }
+    }
+
+    /// Sets whether `.name` and `has` ignore the case of ASCII letters in keys.
+    pub fn with_ignore_case(&self, ignore_case: bool) -> Env {
+        Env {
+            ignore_case,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the entry has the key `name`.
+    fn key_matches(&self, e: &Entry, name: &str) -> bool {
+        e.key.as_ref().is_some_and(|k| {
+            let key = k.scalar.text.as_str();
+            key == name || (self.ignore_case && key.eq_ignore_ascii_case(name))
+        })
     }
 
     fn get(&self, name: &str) -> Option<&Val> {
@@ -154,7 +173,7 @@ fn eval_ast(ast: &Ast, input: &Val, env: &Env) -> Outs {
             Ok(out)
         }
         Ast::Field(name, nth) => {
-            let found = field(input, name)?;
+            let found = field(input, name, env)?;
             match nth {
                 None => Ok(found),
                 Some(idx) => {
@@ -172,7 +191,7 @@ fn eval_ast(ast: &Ast, input: &Val, env: &Env) -> Outs {
             let mut out = Vec::new();
             for i in eval(idx, input, env)? {
                 match i.atom() {
-                    Atom::Str(s) => out.extend(field(input, s)?),
+                    Atom::Str(s) => out.extend(field(input, s, env)?),
                     _ => {
                         let items = iterate(input)?;
                         if let Some(v) = pick(&items, &i)? {
@@ -338,14 +357,14 @@ fn recurse(v: &Val, out: &mut Vec<Val>) {
 
 /// `.name`: all the entries of the block with that key, in order.  Empty for
 /// a scalar entry; an error for strings, numbers and arrays.
-fn field(input: &Val, name: &str) -> Outs {
+fn field(input: &Val, name: &str, env: &Env) -> Outs {
     match input {
         Val::Null => Ok(Vec::new()),
         Val::Node(n) => match n.children() {
             Some(children) => Ok(children
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| e.key.as_ref().is_some_and(|k| k.scalar.text == name))
+                .filter(|(_, e)| env.key_matches(e, name))
                 .map(|(i, _)| Val::Node(n.child(i)))
                 .collect()),
             // A scalar entry has no children, like a block without the key:
@@ -837,7 +856,7 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         | ("join", 1)
         | ("test", 1)
         | ("test", 2)
-        | ("has", 1) => cartesian(args, input, env, &mut |v| str_fn(name, input, v)),
+        | ("has", 1) => cartesian(args, input, env, &mut |v| str_fn(name, input, v, env)),
         ("loc", 0) => {
             let Some(table) = &env.loc else {
                 return err("loc: no localisation loaded; use --loc DIR");
@@ -876,18 +895,15 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
     }
 }
 
-fn str_fn(name: &str, input: &Val, args: &[Val]) -> R<Val> {
+fn str_fn(name: &str, input: &Val, args: &[Val], env: &Env) -> R<Val> {
     let a = &args[0];
     Ok(match name {
         "has" => {
             let k = want_str(a, "has")?;
             match input {
-                Val::Node(n) if n.children().is_some() => Val::Bool(
-                    n.children()
-                        .unwrap()
-                        .iter()
-                        .any(|e| e.key.as_ref().is_some_and(|x| x.scalar.text == k)),
-                ),
+                Val::Node(n) if n.children().is_some() => {
+                    Val::Bool(n.children().unwrap().iter().any(|e| env.key_matches(e, k)))
+                }
                 _ => return err(format!("has: expected a block, got {}", desc(input))),
             }
         }

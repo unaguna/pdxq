@@ -26,6 +26,9 @@ pdxq --with-location '..date | select(op == ">" and . >= 1939.1.1)' events/
 
 # cost が書かれている箇所
 pdxq --with-location '..cost' common/national_focus/
+
+# 画像の定義（spriteType と SpriteType の表記の違いを区別しない）
+pdxq --with-location --ignore-case '..spriteType.name' interface/
 ```
 
 ## 集計する
