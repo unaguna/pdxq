@@ -830,6 +830,41 @@ fn slurp_with_errors() {
 }
 
 #[test]
+fn ignore_case_applies_to_keys() {
+    let src = b"spriteTypes = {
+\tspriteType = { name = GFX_a }
+\tSpriteType = { Name = GFX_b }
+\tother = { name = gfx_A }
+\tx = { GER ITA }
+}";
+    let run = |q: &str| {
+        let (out, err, c) = code(&["--ignore-case", "-r", q], src);
+        assert_eq!(c, 0, "{q}: {err}");
+        out
+    };
+    let (out, _, _) = code(&["-r", "..spriteType.name"], src);
+    assert_eq!(out, "GFX_a\n");
+    assert_eq!(run("..spriteType.name"), "GFX_a\nGFX_b\n");
+    assert_eq!(run(".SPRITETYPES.spritetype[1].name"), "GFX_b\n");
+    assert_eq!(
+        run(r#".spriteTypes.["spritetype"] | key"#),
+        "spriteType\nSpriteType\n"
+    );
+    assert_eq!(
+        run(r#".spriteTypes | has("SPRITETYPE"), has("sprite")"#),
+        "true\nfalse\n"
+    );
+    // Kept inside `as` and `reduce`, which make new environments.
+    assert_eq!(run("1 as $x | ..spriteType[1].name"), "GFX_b\n");
+    // Values, `key` included, are compared exactly.
+    assert_eq!(run(r#"[.. | select(.name? == "GFX_a")] | length"#), "1\n");
+    assert_eq!(run(r#"[.. | select(key == "spriteType")] | length"#), "1\n");
+
+    let (_, err, c) = code(&["--ignore-case", "--to-json"], src);
+    assert_eq!(c, 2, "{err}");
+}
+
+#[test]
 fn slurp_reads_directories_and_stdin() {
     let t = SlurpFiles::new("slurp-inputs");
     let dir = t.dir.path("");

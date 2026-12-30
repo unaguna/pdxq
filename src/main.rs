@@ -75,6 +75,12 @@ struct Cli {
     #[arg(short, long)]
     slurp: bool,
 
+    /// Query: ignore the case of ASCII letters in keys, so that .spriteType
+    /// also finds SpriteType. Applies to .foo, ..foo, .["foo"] and has("foo");
+    /// values are still compared exactly.
+    #[arg(long, conflicts_with_all = ["to_json", "from_json"])]
+    ignore_case: bool,
+
     /// Query: set $NAME to the string VALUE.
     #[arg(long, num_args = 2, value_names = ["NAME", "VALUE"], action = clap::ArgAction::Append)]
     arg: Vec<String>,
@@ -549,7 +555,7 @@ fn run_query(cli: &Cli) -> io::Result<ExitCode> {
             return Ok(ExitCode::from(EXIT_COMPILE));
         }
     };
-    let mut env = Env::default();
+    let mut env = Env::default().with_ignore_case(cli.ignore_case);
     for pair in cli.arg.chunks(2) {
         env = env.bind(&pair[0], Val::str(pair[1].as_str()));
     }
