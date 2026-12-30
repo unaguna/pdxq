@@ -1,7 +1,7 @@
 //! Printing query results as PDX script, raw text or JSON.
 
-use super::value::{Atom, Node, Val, fmt_num};
-use crate::cst::{Block, Document, Entry, Format, Scalar, Text, Value};
+use super::value::{Atom, Node, Val, fmt_num, is_plain_number, parse_int, parse_num};
+use crate::cst::{Block, Document, Entry, Format, Key, Operator, Scalar, Text, Value};
 use crate::json::{ToJsonOptions, entry_to_json, to_json};
 use crate::loc;
 use crate::writer::{is_valid_bare, sanitize_quoted, write_document};
@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 const INDENT: &str = "\t";
 
 /// A result written as PDX script: entries as `key = value`, other values as
-/// bare or quoted scalars, arrays as `{ ... }`.  Comments inside blocks are
+/// bare or quoted scalars, arrays and objects as `{ ... }`.  Comments inside blocks are
 /// kept; the text is re-indented to start at column 0.
 pub fn to_pdx(v: &Val) -> String {
     if let Val::Node(n) = v
@@ -85,8 +85,45 @@ pub fn to_json_value(v: &Val, with_location: bool) -> Json {
         Val::Int(i) => int_json(*i),
         Val::Str(s) => Json::String(s.to_string()),
         Val::Arr(a) => Json::Array(a.iter().map(|x| to_json_value(x, with_location)).collect()),
+        Val::Obj(o) => Json::Object(
+            o.iter()
+                .map(|(k, x)| (k.to_string(), field_json(x, with_location)))
+                .collect(),
+        ),
         Val::Node(n) => node_json(n, with_location),
     }
+}
+
+/// A value inside an object.  The object gives it a name, so an entry is
+/// written as its value only, and as a number if it is one: `{id: .id}` is
+/// for other tools, not for `--from-json`.
+fn field_json(v: &Val, with_location: bool) -> Json {
+    match v {
+        Val::Arr(a) => Json::Array(a.iter().map(|x| field_json(x, with_location)).collect()),
+        Val::Node(n) => match n.scalar() {
+            Some(s) => scalar_json(s),
+            None => node_json(
+                &Node {
+                    as_value: true,
+                    ..n.clone()
+                },
+                with_location,
+            ),
+        },
+        _ => to_json_value(v, with_location),
+    }
+}
+
+fn scalar_json(s: &Scalar) -> Json {
+    let number = if !is_plain_number(s) {
+        None
+    } else if let Some(i) = parse_int(&s.text) {
+        // Beyond 64 bits the digits are kept as a string.
+        (i64::try_from(i).is_ok() || u64::try_from(i).is_ok()).then(|| int_json(i))
+    } else {
+        parse_num(&s.text).filter(|n| n.abs() < 1e15).map(num_json)
+    };
+    number.unwrap_or_else(|| Json::String(s.text.to_string()))
 }
 
 fn num_json(n: f64) -> Json {
@@ -128,13 +165,16 @@ fn node_json(n: &Node, with_location: bool) -> Json {
     j
 }
 
-fn scalar_entry(text: &str) -> Entry {
-    let scalar = if is_valid_bare(text) {
+fn scalar(text: &str) -> Scalar {
+    if is_valid_bare(text) {
         Scalar::bare(text)
     } else {
         Scalar::quoted(sanitize_quoted(text))
-    };
-    keyless(Value::Scalar(scalar))
+    }
+}
+
+fn scalar_entry(text: &str) -> Entry {
+    keyless(Value::Scalar(scalar(text)))
 }
 
 fn keyless(value: Value) -> Entry {
@@ -157,6 +197,23 @@ fn val_entry(v: &Val, depth: usize) -> Entry {
         Val::Str(s) => scalar_entry(s),
         Val::Arr(items) => keyless(Value::Block(Block {
             entries: items.iter().map(|x| val_entry(x, depth + 1)).collect(),
+            close: None,
+            closed: true,
+        })),
+        Val::Obj(fields) => keyless(Value::Block(Block {
+            entries: fields
+                .iter()
+                .map(|(k, x)| Entry {
+                    key: Some(Key {
+                        scalar: scalar(k),
+                        after_key: None,
+                        op: Operator::Eq,
+                        after_op: None,
+                        version: None,
+                    }),
+                    ..val_entry(x, depth + 1)
+                })
+                .collect(),
             close: None,
             closed: true,
         })),

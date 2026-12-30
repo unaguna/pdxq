@@ -16,6 +16,8 @@ pub enum Tok {
     Ident(String),
     /// `$name`
     Var(String),
+    /// `@name`, with the `@`
+    Format(String),
     Num(f64),
     /// An integer that `f64` cannot hold exactly.
     Int(i128),
@@ -97,6 +99,14 @@ impl Lexer<'_> {
                         return self.err(start, "expected a variable name after '$'");
                     }
                     Tok::Var(name)
+                }
+                b'@' => {
+                    self.pos += 1;
+                    let name = self.ident();
+                    if name.is_empty() {
+                        return self.err(start, "expected a format name after '@'");
+                    }
+                    Tok::Format(format!("@{name}"))
                 }
                 b'0'..=b'9' => self.number(),
                 c if is_ident_start(c) => Tok::Ident(self.ident()),

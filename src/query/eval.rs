@@ -2,7 +2,7 @@
 
 use super::loc_table::LocTable;
 use super::parser::{Ast, BinOp, InterpPart};
-use super::value::{Atom, Node, Val, compare, equal, fmt_num, total_order};
+use super::value::{Atom, Node, Val, compare, equal, fmt_num, is_plain_number, total_order};
 use crate::cst::Entry;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -95,10 +95,13 @@ impl Env {
 
     /// Whether the entry has the key `name`.
     fn key_matches(&self, e: &Entry, name: &str) -> bool {
-        e.key.as_ref().is_some_and(|k| {
-            let key = k.scalar.text.as_str();
-            key == name || (self.ignore_case && key.eq_ignore_ascii_case(name))
-        })
+        e.key
+            .as_ref()
+            .is_some_and(|k| self.name_matches(k.scalar.text.as_str(), name))
+    }
+
+    fn name_matches(&self, key: &str, name: &str) -> bool {
+        key == name || (self.ignore_case && key.eq_ignore_ascii_case(name))
     }
 
     fn get(&self, name: &str) -> Option<&Val> {
@@ -154,7 +157,7 @@ pub fn to_text(v: &Val) -> String {
         Atom::Num(n) => fmt_num(n),
         Atom::Int(i) => i.to_string(),
         Atom::Str(s) => s.to_string(),
-        Atom::Arr(_) | Atom::Block(_) => super::output::to_pdx(v),
+        Atom::Arr(_) | Atom::Obj(_) | Atom::Block(_) => super::output::to_pdx(v),
     }
 }
 
@@ -179,8 +182,13 @@ fn eval_ast(ast: &Ast, input: &Val, env: &Env) -> Outs {
                 Some(idx) => {
                     let mut out = Vec::new();
                     for i in eval(idx, input, env)? {
-                        if let Some(v) = pick(&found, &i)? {
-                            out.push(v);
+                        if let Val::Obj(_) = input {
+                            // Keys are unique here, so `[n]` is about the value.
+                            for v in &found {
+                                out.extend(index(v, &i, env)?);
+                            }
+                        } else {
+                            out.extend(pick(&found, &i)?);
                         }
                     }
                     Ok(out)
@@ -190,15 +198,7 @@ fn eval_ast(ast: &Ast, input: &Val, env: &Env) -> Outs {
         Ast::Index(idx) => {
             let mut out = Vec::new();
             for i in eval(idx, input, env)? {
-                match i.atom() {
-                    Atom::Str(s) => out.extend(field(input, s, env)?),
-                    _ => {
-                        let items = iterate(input)?;
-                        if let Some(v) = pick(&items, &i)? {
-                            out.push(v);
-                        }
-                    }
-                }
+                out.extend(index(input, &i, env)?);
             }
             Ok(out)
         }
@@ -293,6 +293,30 @@ fn eval_ast(ast: &Ast, input: &Val, env: &Env) -> Outs {
         }
         Ast::Array(None) => Ok(vec![Val::Arr(Rc::new(Vec::new()))]),
         Ast::Array(Some(e)) => Ok(vec![Val::Arr(Rc::new(eval(e, input, env)?))]),
+        Ast::Object(fields) => {
+            let mut acc: Vec<Vec<(Rc<str>, Val)>> = vec![Vec::new()];
+            for (key, value) in fields {
+                let keys = eval(key, input, env)?;
+                let mut vals = eval(value, input, env)?;
+                // A missing key gives no output, but the object is still wanted.
+                if vals.is_empty() {
+                    vals.push(Val::Null);
+                }
+                let mut next = Vec::new();
+                for a in &acc {
+                    for k in &keys {
+                        let k: Rc<str> = want_str(k, "object key")?.into();
+                        for v in &vals {
+                            let mut a = a.clone();
+                            a.push((k.clone(), v.clone()));
+                            next.push(a);
+                        }
+                    }
+                }
+                acc = next;
+            }
+            Ok(acc.into_iter().map(Val::obj).collect())
+        }
         Ast::Var(name) => match env.get(name) {
             Some(v) => Ok(vec![v.clone()]),
             None => err(format!("${name} is not defined")),
@@ -344,6 +368,7 @@ fn recurse(v: &Val, out: &mut Vec<Val>) {
     out.push(v.clone());
     match v {
         Val::Arr(a) => a.iter().for_each(|x| recurse(x, out)),
+        Val::Obj(o) => o.iter().for_each(|(_, x)| recurse(x, out)),
         Val::Node(n) => {
             if let Some(children) = n.children() {
                 for i in 0..children.len() {
@@ -355,11 +380,25 @@ fn recurse(v: &Val, out: &mut Vec<Val>) {
     }
 }
 
-/// `.name`: all the entries of the block with that key, in order.  Empty for
-/// a scalar entry; an error for strings, numbers and arrays.
+/// `.[i]`: the i-th item, or what has the key when `i` is a string.
+fn index(input: &Val, i: &Val, env: &Env) -> Outs {
+    match i.atom() {
+        Atom::Str(s) => field(input, s, env),
+        _ => Ok(pick(&iterate(input)?, i)?.into_iter().collect()),
+    }
+}
+
+/// `.name`: all the entries of the block with that key, in order, or the value
+/// in an object.  Empty for a scalar entry; an error for strings, numbers and
+/// arrays.
 fn field(input: &Val, name: &str, env: &Env) -> Outs {
     match input {
         Val::Null => Ok(Vec::new()),
+        Val::Obj(o) => Ok(o
+            .iter()
+            .filter(|(k, _)| env.name_matches(k, name))
+            .map(|(_, v)| v.clone())
+            .collect()),
         Val::Node(n) => match n.children() {
             Some(children) => Ok(children
                 .iter()
@@ -375,10 +414,12 @@ fn field(input: &Val, name: &str, env: &Env) -> Outs {
     }
 }
 
-/// `.[]`: the entries of a block or the elements of an array.
+/// `.[]`: the entries of a block, the elements of an array or the values of an
+/// object.
 fn iterate(input: &Val) -> Outs {
     match input {
         Val::Arr(a) => Ok(a.as_ref().clone()),
+        Val::Obj(o) => Ok(o.iter().map(|(_, v)| v.clone()).collect()),
         Val::Node(n) => match n.children() {
             Some(children) => Ok((0..children.len()).map(|i| Val::Node(n.child(i))).collect()),
             None => err(format!("cannot iterate over {}", desc(input))),
@@ -428,6 +469,7 @@ fn binop(op: BinOp, l: &Val, r: &Val) -> R<Val> {
             (Atom::Null, _) => r.clone(),
             (_, Atom::Null) => l.clone(),
             (Atom::Arr(a), Atom::Arr(b)) => Val::Arr(Rc::new(a.iter().chain(b).cloned().collect())),
+            (Atom::Obj(a), Atom::Obj(b)) => Val::obj(a.iter().chain(b).cloned()),
             _ => match (l.as_num(), r.as_num()) {
                 (Some(a), Some(b)) => Val::Num(a + b),
                 _ => match (l.atom(), r.atom()) {
@@ -506,10 +548,10 @@ fn want_str<'a>(v: &'a Val, what: &str) -> R<&'a str> {
 
 fn want_arr(v: &Val, what: &str) -> R<Vec<Val>> {
     match v {
-        Val::Arr(a) => Ok(a.as_ref().clone()),
+        Val::Arr(_) | Val::Obj(_) => iterate(v),
         Val::Node(n) if n.children().is_some() => iterate(v),
         _ => err(format!(
-            "{what}: expected an array or a block, got {}",
+            "{what}: expected an array, an object or a block, got {}",
             desc(v)
         )),
     }
@@ -524,16 +566,45 @@ fn one(v: Val) -> Outs {
 }
 
 thread_local! {
-    static REGEX_CACHE: std::cell::RefCell<HashMap<String, regex::Regex>> = Default::default();
+    static REGEX_CACHE: std::cell::RefCell<HashMap<String, Rc<regex::Regex>>> = Default::default();
 }
 
-fn regex_test(s: &str, re: &str, flags: &str) -> R<bool> {
+/// A compiled regular expression with the flags that are not part of it.
+struct Pattern {
+    re: Rc<regex::Regex>,
+    /// `g`: all the matches, not only the first one.
+    global: bool,
+    /// `n`: ignore empty matches.
+    skip_empty: bool,
+}
+
+impl Pattern {
+    fn matches<'s>(&self, s: &'s str) -> Vec<regex::Captures<'s>> {
+        self.re
+            .captures_iter(s)
+            .filter(|c| !(self.skip_empty && c[0].is_empty()))
+            .take(if self.global { usize::MAX } else { 1 })
+            .collect()
+    }
+
+    /// The named groups of a match as an object; `null` for a group that did
+    /// not take part.
+    fn groups(&self, c: &regex::Captures) -> Val {
+        Val::obj(self.re.capture_names().flatten().map(|name| {
+            let v = c.name(name).map_or(Val::Null, |m| Val::str(m.as_str()));
+            (Rc::from(name), v)
+        }))
+    }
+}
+
+/// Compiles `re` for the function `what`.
+fn pattern(what: &str, re: &str, flags: &str) -> R<Pattern> {
     let mut prefix = String::new();
     for f in flags.chars() {
         match f {
             'i' | 'x' | 's' => prefix.push(f),
             'g' | 'n' => {}
-            _ => return err(format!("test: unknown regex flag '{f}'")),
+            _ => return err(format!("{what}: unknown regex flag '{f}'")),
         }
     }
     let pattern = if prefix.is_empty() {
@@ -545,11 +616,100 @@ fn regex_test(s: &str, re: &str, flags: &str) -> R<bool> {
         let mut c = c.borrow_mut();
         if !c.contains_key(&pattern) {
             let r = regex::Regex::new(&pattern)
-                .map_err(|e| RunError::msg(format!("test: invalid regex: {e}")))?;
-            c.insert(pattern.clone(), r);
+                .map_err(|e| RunError::msg(format!("{what}: invalid regex: {e}")))?;
+            c.insert(pattern.clone(), Rc::new(r));
         }
-        Ok(c[&pattern].is_match(s))
+        Ok(Pattern {
+            re: c[&pattern].clone(),
+            global: flags.contains('g'),
+            skip_empty: flags.contains('n'),
+        })
     })
+}
+
+/// `sub`, `gsub`, `capture` and `splits`.
+fn regex_fn(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
+    let s = want_str(input, name)?;
+    // The replacement is run on each match, not on the input.
+    let (replacement, flags) = match name {
+        "sub" | "gsub" => (Some(&args[1]), args.get(2)),
+        _ => (None, args.get(1)),
+    };
+    let flags = match flags {
+        Some(f) => eval(f, input, env)?,
+        None => vec![Val::str("")],
+    };
+    let mut out = Vec::new();
+    for f in &flags {
+        for re in &eval(&args[0], input, env)? {
+            let mut p = pattern(name, want_str(re, name)?, want_str(f, name)?)?;
+            p.global |= matches!(name, "gsub" | "splits");
+            let matches = p.matches(s);
+            if name == "capture" {
+                out.extend(matches.iter().map(|c| p.groups(c)));
+                continue;
+            }
+            // The text up to the end of the last match; one for each output of
+            // the replacement.
+            let mut done: Vec<String> = Vec::new();
+            let mut end = 0;
+            for (i, c) in matches.iter().enumerate() {
+                let m = c.get(0).unwrap();
+                let before = &s[end..m.start()];
+                end = m.end();
+                let Some(replacement) = replacement else {
+                    out.push(Val::str(before));
+                    continue;
+                };
+                let texts = eval(replacement, &p.groups(c), env)?;
+                if i == 0 {
+                    done = vec![String::new(); texts.len()];
+                }
+                // With several outputs, the n-th result uses the n-th output
+                // for every match.
+                done.truncate(texts.len());
+                for (d, t) in done.iter_mut().zip(&texts) {
+                    d.push_str(before);
+                    d.push_str(want_str(t, name)?);
+                }
+            }
+            let rest = &s[end..];
+            if replacement.is_none() || matches.is_empty() {
+                out.push(Val::str(rest));
+            } else {
+                out.extend(done.into_iter().map(|d| Val::str(d + rest)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `@tsv` and `@csv`: one line for an array, or for the values of an object or
+/// a block.
+fn table_row(format: &str, input: &Val) -> R<Val> {
+    let csv = format == "@csv";
+    let cells: Vec<String> = want_arr(input, format)?
+        .iter()
+        .map(|v| {
+            Ok(match v.atom() {
+                Atom::Null => String::new(),
+                Atom::Str(s) if csv => match v {
+                    Val::Node(n) if n.scalar().is_some_and(is_plain_number) => s.to_string(),
+                    _ => format!("\"{}\"", s.replace('"', "\"\"")),
+                },
+                Atom::Str(s) => s
+                    .replace('\\', "\\\\")
+                    .replace('\t', "\\t")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r"),
+                Atom::Bool(_) | Atom::Num(_) | Atom::Int(_) => to_text(v),
+                Atom::Arr(_) | Atom::Obj(_) | Atom::Block(_) => {
+                    return err_at(v, format!("{format}: {} cannot be a cell", desc(v)));
+                }
+            })
+        })
+        .collect::<R<_>>()?;
+    Ok(Val::str(cells.join(if csv { "," } else { "\t" })))
 }
 
 fn sort_vals(mut v: Vec<(Val, Val)>) -> Vec<(Val, Val)> {
@@ -624,6 +784,16 @@ pub(super) const BUILTINS: &[(&str, usize)] = &[
     ("join", 1),
     ("test", 1),
     ("test", 2),
+    ("sub", 2),
+    ("sub", 3),
+    ("gsub", 2),
+    ("gsub", 3),
+    ("capture", 1),
+    ("capture", 2),
+    ("splits", 1),
+    ("splits", 2),
+    ("@tsv", 0),
+    ("@csv", 0),
     ("has", 1),
     ("keys", 0),
     ("key", 0),
@@ -678,6 +848,7 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
             Atom::Int(i) => i.checked_abs().map_or(Val::Num((i as f64).abs()), Val::int),
             Atom::Str(s) => Val::Num(s.chars().count() as f64),
             Atom::Arr(a) => Val::Num(a.len() as f64),
+            Atom::Obj(o) => Val::Num(o.len() as f64),
             Atom::Block(n) => Val::Num(n.children().map_or(0, <[_]>::len) as f64),
         }),
         ("first", 0) => Ok(want_arr(input, "first")?.into_iter().take(1).collect()),
@@ -857,6 +1028,15 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
         | ("test", 1)
         | ("test", 2)
         | ("has", 1) => cartesian(args, input, env, &mut |v| str_fn(name, input, v, env)),
+        ("sub", 2)
+        | ("sub", 3)
+        | ("gsub", 2)
+        | ("gsub", 3)
+        | ("capture", 1)
+        | ("capture", 2)
+        | ("splits", 1)
+        | ("splits", 2) => regex_fn(name, args, input, env),
+        ("@tsv", 0) | ("@csv", 0) => one(table_row(name, input)?),
         ("loc", 0) => {
             let Some(table) = &env.loc else {
                 return err("loc: no localisation loaded; use --loc DIR");
@@ -870,13 +1050,17 @@ fn call(name: &str, args: &[Ast], input: &Val, env: &Env) -> Outs {
             one(table.get(&key).map_or(Val::Null, |n| Val::Node(n.clone())))
         }
         ("keys", 0) => match input {
+            Val::Obj(o) => one(arr(o.iter().map(|(k, _)| Val::Str(k.clone())).collect())),
             Val::Node(n) if n.children().is_some() => one(arr(n
                 .children()
                 .unwrap()
                 .iter()
                 .filter_map(|e| e.key.as_ref().map(|k| Val::str(k.scalar.text.as_str())))
                 .collect())),
-            _ => err(format!("keys: expected a block, got {}", desc(input))),
+            _ => err(format!(
+                "keys: expected a block or an object, got {}",
+                desc(input)
+            )),
         },
         ("key", 0)
         | ("op", 0)
@@ -901,10 +1085,16 @@ fn str_fn(name: &str, input: &Val, args: &[Val], env: &Env) -> R<Val> {
         "has" => {
             let k = want_str(a, "has")?;
             match input {
+                Val::Obj(o) => Val::Bool(o.iter().any(|(key, _)| env.name_matches(key, k))),
                 Val::Node(n) if n.children().is_some() => {
                     Val::Bool(n.children().unwrap().iter().any(|e| env.key_matches(e, k)))
                 }
-                _ => return err(format!("has: expected a block, got {}", desc(input))),
+                _ => {
+                    return err(format!(
+                        "has: expected a block or an object, got {}",
+                        desc(input)
+                    ));
+                }
             }
         }
         "join" => {
@@ -939,7 +1129,7 @@ fn str_fn(name: &str, input: &Val, args: &[Val], env: &Env) -> R<Val> {
                         Some(f) => want_str(f, "test")?,
                         None => "",
                     };
-                    Val::Bool(regex_test(s, t, flags)?)
+                    Val::Bool(pattern("test", t, flags)?.re.is_match(s))
                 }
                 _ => unreachable!(),
             }

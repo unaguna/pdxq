@@ -36,9 +36,61 @@ jq では JSON の値が流れますが、pdxq では **エントリ**（`key op
 
 ## jq と同じもの
 
-`|` `,` `( )` `[f]`、`select` `empty` `not` `and` `or` `//`、`==` `!=` `<` `<=` `>` `>=`、`+ - * / %`、`if ... then ... elif ... else ... end`、`f as $x | ...`、`reduce`、`try ... catch ...`、文字列の埋め込み `"\(.id): \(.cost)"`、`length` `type` `first` `last` `first(f)` `last(f)` `limit(n; f)` `nth(n; f)` `isempty(f)` `range` `map` `add` `any` `all` `sort` `sort_by` `group_by` `unique` `unique_by` `min` `max` `min_by` `max_by` `tostring` `tonumber` `ascii_downcase` `ascii_upcase` `startswith` `endswith` `contains` `ltrimstr` `rtrimstr` `split` `join` `test("正規表現"; "i")` `floor` `ceil` `round` `abs` `error` `values` `recurse` `true` `false` `null`。
+`|` `,` `( )` `[f]` `{a: f}`、`select` `empty` `not` `and` `or` `//`、`==` `!=` `<` `<=` `>` `>=`、`+ - * / %`、`if ... then ... elif ... else ... end`、`f as $x | ...`、`reduce`、`try ... catch ...`、文字列の埋め込み `"\(.id): \(.cost)"`、`length` `type` `first` `last` `first(f)` `last(f)` `limit(n; f)` `nth(n; f)` `isempty(f)` `range` `map` `add` `any` `all` `sort` `sort_by` `group_by` `unique` `unique_by` `min` `max` `min_by` `max_by` `tostring` `tonumber` `ascii_downcase` `ascii_upcase` `startswith` `endswith` `contains` `ltrimstr` `rtrimstr` `split` `join` `test("正規表現"; "i")` `sub` `gsub` `capture` `splits` `@tsv` `@csv` `floor` `ceil` `round` `abs` `error` `values` `recurse` `true` `false` `null`。
 
-関数定義（`def`）、オブジェクトの組み立て（`{a: 1}`）、書き換え（`=` `|=` `del` など）はまだ使えません。書き換えは次の段階で追加する予定です。
+関数定義（`def`）、`@tsv` と `@csv` 以外の書式（`@json` など）、書き換え（`=` `|=` `del` など）はまだ使えません。書き換えは次の段階で追加する予定です。
+
+## オブジェクトを組み立てる
+
+`{名前: 式, ...}` で、必要な項目だけに名前を付けてまとめます。`-j -c` を付けると、1 件が 1 行の JSON になります。
+
+```sh
+pdxq -j -c '..focus | {id: .id, cost: .cost}' common/national_focus/
+# {"id":"GER_army_reform","cost":10}
+# {"id":"GER_navy","cost":null}
+```
+
+- `{id: .id}` は `{id}` と書けます。`{$x}` は `{x: $x}` と同じです。キーを計算するときは `{(式): 値}` と書きます。
+- 式の結果がないとき（キーがないときなど）は `null` になります。jq と違い、`{a: empty}` も `{"a": null}` です。
+- 式の結果が複数あるときは、その数だけオブジェクトができます。1 つにまとめるには `{ids: [..focus.id]}` のように `[ ]` で囲みます。
+- JSON で出力するとき、オブジェクトの中のエントリは値だけになり、引用符のない数値は JSON の数値になります（`007` のように 0 で始まるものは文字列のまま）。ブロックは [`--to-json` の形式](json.md#json-の形式)のエントリの配列です。`-j` を付けないときは `{ id = GER_navy ... }` のようなブロックで出力します。
+- `.id` で値を取り出せます。`.[]` `keys` `has` `length` も使え、`+` で 2 つを合わせられます（同じキーは右側が優先）。
+
+## 表にする（`@tsv` / `@csv`）
+
+配列を、タブ区切り（`@tsv`）かカンマ区切り（`@csv`）の 1 行にします。`-r` と一緒に使います。
+
+```sh
+pdxq -r '..focus | {id, cost} | @csv' common/national_focus/
+# "GER_army_reform",10
+# "GER_navy",
+```
+
+- オブジェクトやブロックを渡すと、値を順に並べます（jq では配列だけ）。
+- `null` は空欄になります。`[.id, .cost]` のように配列で書くと、`cost` がない行は列が 1 つ減ります。列をそろえるには、上の例のように `{ }` を使うか、`[.id, .cost // null]` と書きます。
+- `@csv` は文字列を `"` で囲み、中の `"` を `""` にします。引用符のない数値はそのまま書きます。
+- `@tsv` は、値の中のタブ・改行・`\` を `\t` `\n` `\\` にします。localisation の `\n` は `\` と `n` の 2 文字なので、`\\n` になります（jq と同じ）。値をそのまま出力するには、`@tsv` の代わりに `join("\t")` を使います：`{id, name: .id | loc} | join("\t")`。`null` は同じく空欄になりますが、値に本物のタブや改行があると列や行が崩れます。
+
+## 正規表現で置き換える・取り出す
+
+| 関数 | 結果 |
+| --- | --- |
+| `sub("正規表現"; "置換後")` | 最初の 1 か所を置き換えた文字列 |
+| `gsub("正規表現"; "置換後")` | すべてを置き換えた文字列 |
+| `capture("正規表現")` | 名前付きグループ `(?<名前>...)` に合った部分のオブジェクト。合わなければ何も返さない |
+| `splits("正規表現")` | 合ったところで区切った文字列を 1 つずつ返す |
+
+```sh
+# GER_army_reform → army reform
+pdxq -r '..focus.id | sub("^GER_"; "") | gsub("_"; " ")' common/national_focus/
+
+# {"tag":"GER","name":"army_reform"}
+pdxq -j -c '..focus.id | capture("^(?<tag>[A-Z]{3})_(?<name>.+)$")' common/national_focus/
+```
+
+- 置換後の文字列の中では、グループの内容を `"\(.名前)"` で使えます：`sub("^(?<tag>[A-Z]{3})_"; "\(.tag | ascii_downcase)_")`。
+- どれも最後の引数にフラグを渡せます：`i`（大文字と小文字を区別しない）、`g`（すべて）、`n`（空の一致を無視する）、`x`（空白を無視する）、`s`（`.` を改行にも合わせる）。
+- 結果は文字列です。元のファイルは変わりません。
 
 ## 値と比較
 

@@ -120,6 +120,8 @@ pub enum Val {
     Int(i128),
     Str(Rc<str>),
     Arr(Rc<Vec<Val>>),
+    /// Made by `{ ... }`: unique keys, in the order they were added.
+    Obj(Rc<Vec<(Rc<str>, Val)>>),
     Node(Node),
 }
 
@@ -132,6 +134,7 @@ pub enum Atom<'a> {
     Int(i128),
     Str(&'a str),
     Arr(&'a [Val]),
+    Obj(&'a [(Rc<str>, Val)]),
     Block(&'a Node),
 }
 
@@ -149,6 +152,18 @@ impl Val {
         }
     }
 
+    /// An object.  When a key is repeated, the last value wins.
+    pub fn obj(pairs: impl IntoIterator<Item = (Rc<str>, Val)>) -> Val {
+        let mut out: Vec<(Rc<str>, Val)> = Vec::new();
+        for (k, v) in pairs {
+            match out.iter_mut().find(|(have, _)| *have == k) {
+                Some(slot) => slot.1 = v,
+                None => out.push((k, v)),
+            }
+        }
+        Val::Obj(Rc::new(out))
+    }
+
     pub fn atom(&self) -> Atom<'_> {
         match self {
             Val::Null => Atom::Null,
@@ -157,6 +172,7 @@ impl Val {
             Val::Int(i) => Atom::Int(*i),
             Val::Str(s) => Atom::Str(s),
             Val::Arr(a) => Atom::Arr(a),
+            Val::Obj(o) => Atom::Obj(o),
             Val::Node(n) => match n.scalar() {
                 Some(s) => Atom::Str(&s.text),
                 None => Atom::Block(n),
@@ -175,6 +191,7 @@ impl Val {
             Atom::Num(_) | Atom::Int(_) => "number",
             Atom::Str(_) => "string",
             Atom::Arr(_) => "array",
+            Atom::Obj(_) => "object",
             Atom::Block(_) => "block",
         }
     }
@@ -278,6 +295,14 @@ fn is_date(v: &Val) -> bool {
     matches!(v.atom(), Atom::Str(s) if parse_date(s).is_some())
 }
 
+/// Whether a scalar is written as a plain number.  Not when it is quoted, nor
+/// when it has leading zeros (`007`), which a number would lose.
+pub fn is_plain_number(s: &crate::cst::Scalar) -> bool {
+    let digits = s.text.trim_start_matches(['-', '+']).as_bytes();
+    let leading_zero = matches!(digits, [b'0', b'0'..=b'9', ..]);
+    !s.quoted && !leading_zero && parse_num(&s.text).is_some()
+}
+
 pub fn fmt_num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
@@ -307,6 +332,12 @@ pub fn equal(a: &Val, b: &Val) -> bool {
         (Atom::Str(x), Atom::Str(y)) => x == y,
         (Atom::Arr(x), Atom::Arr(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equal(p, q))
+        }
+        // The order of the keys does not matter.
+        (Atom::Obj(x), Atom::Obj(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, p)| y.iter().any(|(l, q)| k == l && equal(p, q)))
         }
         (Atom::Block(x), Atom::Block(y)) => match (x.children(), y.children()) {
             (Some(p), Some(q)) => entries_equal(p, q),
@@ -367,13 +398,15 @@ fn rank(v: &Val) -> u8 {
         Atom::Str(s) if parse_num(s).is_some() => 3,
         Atom::Str(_) => 4,
         Atom::Arr(_) => 5,
-        Atom::Block(_) => 6,
+        Atom::Obj(_) => 6,
+        Atom::Block(_) => 7,
     }
 }
 
 /// A total order for `sort`, `unique`, `min` and `max`: null < false < true
-/// < numbers < dates < other strings < arrays < blocks, with numbers and dates
-/// compared by value.
+/// < numbers < dates < other strings < arrays < objects < blocks, with numbers
+/// and dates compared by value.  Objects are compared by their sorted keys,
+/// then by the values in that order, as in jq.
 pub fn total_order(a: &Val, b: &Val) -> Ordering {
     let (ra, rb) = (rank(a), rank(b));
     if ra != rb {
@@ -388,6 +421,18 @@ pub fn total_order(a: &Val, b: &Val) -> Ordering {
                 }
             }
             x.len().cmp(&y.len())
+        }
+        (Atom::Obj(x), Atom::Obj(y)) => {
+            let sorted = |o: &[(Rc<str>, Val)]| {
+                let mut o = o.to_vec();
+                o.sort_by(|p, q| p.0.cmp(&q.0));
+                o
+            };
+            let (x, y) = (sorted(x), sorted(y));
+            let keys = x.iter().map(|p| &p.0).cmp(y.iter().map(|q| &q.0));
+            x.iter()
+                .zip(&y)
+                .fold(keys, |o, (p, q)| o.then_with(|| total_order(&p.1, &q.1)))
         }
         (Atom::Block(x), Atom::Block(y)) => {
             (x.doc.path.as_deref(), &x.path[..]).cmp(&(y.doc.path.as_deref(), &y.path[..]))

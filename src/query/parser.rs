@@ -30,6 +30,8 @@ pub enum Ast {
     Str(String),
     Interp(Vec<InterpPart>),
     Array(Option<Box<Ast>>),
+    /// `{ key: value, ... }`
+    Object(Vec<(Ast, Ast)>),
     Var(String),
     /// `src as $name | body`
     As(Box<Ast>, String, Box<Ast>),
@@ -350,10 +352,23 @@ impl Parser {
                 }
             }
             Tok::Op("{") => {
-                return Err(QueryError::at(
-                    start,
-                    "object construction and PDX literals ('{ ... }') are not supported yet",
-                ));
+                let mut fields = Vec::new();
+                if !self.eat_op("}") {
+                    loop {
+                        fields.push(self.object_field()?);
+                        if self.eat_op("}") {
+                            break;
+                        }
+                        if !self.eat_op(",") {
+                            return self.err(format!("expected ',' or '}}'{}", self.found()));
+                        }
+                    }
+                }
+                Ast::Object(fields)
+            }
+            Tok::Format(name) => {
+                check_call(&name, 0, start)?;
+                Ast::Call(name, Vec::new())
             }
             Tok::Ident(id) => match id.as_str() {
                 "if" => self.if_rest()?,
@@ -408,6 +423,49 @@ impl Parser {
                 ));
             }
         })
+    }
+
+    /// `key: value` in an object, or a short form: `id` for `id: .id`, `$x`
+    /// for `x: $x`.
+    fn object_field(&mut self) -> Result<(Ast, Ast), QueryError> {
+        let (key, short) = match self.peek().cloned() {
+            Some(Tok::Ident(name)) => {
+                self.pos += 1;
+                (Ast::Str(name.clone()), Some(Ast::Field(name, None)))
+            }
+            Some(Tok::Str(parts)) => {
+                self.pos += 1;
+                let key = string(parts, self.end)?;
+                (key.clone(), Some(Ast::Index(b(key))))
+            }
+            Some(Tok::Var(name)) => {
+                self.pos += 1;
+                return Ok((Ast::Str(name.clone()), Ast::Var(name)));
+            }
+            Some(Tok::Op("(")) => {
+                self.pos += 1;
+                let key = self.pipe()?;
+                self.expect_op(")")?;
+                (key, None)
+            }
+            _ => return self.err(format!("expected a key like id: .id{}", self.found())),
+        };
+        if let Some(value) = short
+            && !self.is_op(":")
+        {
+            return Ok((key, value));
+        }
+        self.expect_op(":")?;
+        // A ',' ends the value, so this is a pipe of terms without commas.
+        let mut stages = vec![self.alt()?];
+        while self.eat_op("|") {
+            stages.push(self.alt()?);
+        }
+        let last = stages.pop().unwrap();
+        let value = stages
+            .into_iter()
+            .rfold(last, |acc, s| Ast::Pipe(b(s), b(acc)));
+        Ok((key, value))
     }
 
     fn if_rest(&mut self) -> Result<Ast, QueryError> {
@@ -509,6 +567,7 @@ fn describe(t: &Tok) -> String {
         Tok::DeepField(f) => format!("'..{f}'"),
         Tok::Ident(i) => format!("'{i}'"),
         Tok::Var(v) => format!("'${v}'"),
+        Tok::Format(f) => format!("'{f}'"),
         Tok::Num(n) => format!("'{n}'"),
         Tok::Int(i) => format!("'{i}'"),
         Tok::Date(d) => format!("'{d}'"),
@@ -578,7 +637,27 @@ mod tests {
         );
         assert_eq!(parse(".a )").unwrap_err().pos, Some(3));
         assert!(parse("(.a").is_err());
-        assert!(parse("{a: 1}").is_err());
+        assert!(parse("{a: 1").is_err());
+        assert!(parse("{a: 1,}").is_err());
+        assert!(parse("{(.a)}").is_err());
+        let e = parse(". | @nosuch").unwrap_err();
+        assert_eq!(e.message, "@nosuch/0 is not defined");
+        assert_eq!(e.pos, Some(4));
+    }
+
+    #[test]
+    fn objects() {
+        let field = |k: &str, v: Ast| (Ast::Str(k.into()), v);
+        assert_eq!(parse("{}").unwrap(), Ast::Object(vec![]));
+        assert_eq!(
+            parse("{id, n: .a | .b, if: 1, $x}").unwrap(),
+            Ast::Object(vec![
+                field("id", f("id")),
+                field("n", Ast::Pipe(b(f("a")), b(f("b")))),
+                field("if", Ast::Num(1.0)),
+                field("x", Ast::Var("x".into())),
+            ])
+        );
     }
 
     #[test]

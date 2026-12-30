@@ -281,3 +281,140 @@ fn call_arms_are_in_builtin_table() {
         );
     }
 }
+
+/// Outputs as compact JSON, joined by `|`.
+fn json(q: &str) -> String {
+    query(q)
+        .iter()
+        .map(|v| to_json_value(v, false).to_string())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[test]
+fn objects() {
+    // Entries are written as their value, numbers as numbers, and a missing
+    // key as null.
+    assert_eq!(
+        json("..focus | {id, c: .cost, a: .available | count(.[])}"),
+        r#"{"id":"GER_a","c":10,"a":2}|{"id":"GER_b","c":-0.15,"a":null}|{"id":"GER_c","c":"@C","a":null}"#
+    );
+    assert_eq!(json("{x: .nothing}"), r#"{"x":null}"#);
+    assert_eq!(
+        json("{t: .focus_tree.countries}"),
+        r#"{"t":[{"value":"GER"},{"value":"ITA"}]}"#
+    );
+    assert_eq!(
+        json("{ids: [..focus.id]}"),
+        r#"{"ids":["GER_a","GER_b","GER_c"]}"#
+    );
+    // Only unquoted numbers without leading zeros become JSON numbers.
+    let input = input_of(
+        crate::parse_str("a = 007 b = \"1\" c = 1.50 d = 123456789012345678901234567890").unwrap(),
+        None,
+    );
+    let out = Query::parse("{a, b, c, d}")
+        .unwrap()
+        .run(&input, &Env::default());
+    assert_eq!(
+        to_json_value(&out.unwrap()[0], false).to_string(),
+        r#"{"a":"007","b":"1","c":1.5,"d":"123456789012345678901234567890"}"#
+    );
+    // Keys and combinations.
+    assert_eq!(
+        json(r#"1 as $x | {$x, "a b": 2, ("k" + "1"): 3, "n\($x)": 4}"#),
+        r#"{"x":1,"a b":2,"k1":3,"n1":4}"#
+    );
+    assert_eq!(
+        json("{a: (1, 2), b: (3, 4)}"),
+        r#"{"a":1,"b":3}|{"a":1,"b":4}|{"a":2,"b":3}|{"a":2,"b":4}"#
+    );
+    assert_eq!(json("{a: 1, a: 2}"), r#"{"a":2}"#);
+    assert_eq!(json(r#"{"id"}"#), r#"{"id":null}"#);
+    assert!(run_err("{(1): 2}").contains("object key"));
+    // The entry itself is still there.
+    assert_eq!(raw("{d: ..date} | .d | op"), ">");
+}
+
+#[test]
+fn using_objects() {
+    assert_eq!(raw("{a: 1, b: {c: 2}} | .a, .b.c, .nothing"), "1|2");
+    assert_eq!(raw("{a: [7, 8]} | .a[1], .a.[0], .[\"a\"][-1]"), "8|7|8");
+    assert_eq!(raw("{a: {b: 5}} | .a[\"b\"]"), "5");
+    assert_eq!(raw("{b: 1, a: 2} | .[]"), "1|2");
+    assert_eq!(raw("{b: 1, a: 2} | keys | join(\",\")"), "b,a");
+    assert_eq!(
+        raw("{a: 1} | has(\"a\"), has(\"b\"), length, type"),
+        "true|false|1|object"
+    );
+    assert_eq!(raw("{a: {id: 3}} | ..id"), "3");
+    assert_eq!(json("{b: 1, a: 2} + {b: 3}"), r#"{"b":3,"a":2}"#);
+    assert_eq!(
+        raw("{a: 1, b: 2} == {b: 2, a: 1}, {a: 1} == {a: 2}"),
+        "true|false"
+    );
+    assert_eq!(
+        raw("{a: 1, b: 0} < {a: 0, c: 0}, {a: 2} < {b: 1}, {a: 1} < {a: 2}"),
+        "true|true|true"
+    );
+    assert_eq!(
+        json("[..focus | {id}] | sort_by(.id) | last"),
+        r#"{"id":"GER_c"}"#
+    );
+    assert_eq!(
+        pdx("..focus[0] | {id, \"a b\": \"x y\", n: null, f: .available}"),
+        "{\n\tid = GER_a\n\t\"a b\" = \"x y\"\n\tn = null\n\tf = {\n\t\tdate > 1939.1.1\n\t\t# keep me\n\t\thas_country_flag = \"quoted flag\"\n\t}\n}"
+    );
+}
+
+#[test]
+fn table_rows() {
+    assert_eq!(
+        raw("..focus | [.id, .cost] | @csv"),
+        "\"GER_a\",10|\"GER_b\",-.15|\"GER_c\",\"@C\""
+    );
+    assert_eq!(raw("..focus[0] | {id, x: .x, cost} | @tsv"), "GER_a\t\t10");
+    assert_eq!(raw("..countries | @tsv"), "GER\tITA");
+    assert_eq!(
+        raw(r#"["a\tb\\c\nd", null, true, 1.5, "say \"x\", y"] | @tsv, @csv"#),
+        "a\\tb\\\\c\\nd\t\ttrue\t1.5\tsay \"x\", y|\"a\tb\\c\nd\",,true,1.5,\"say \"\"x\"\", y\""
+    );
+    assert!(run_err("[[1]] | @csv").contains("array cannot be a cell"));
+    assert!(run_err("1 | @tsv").contains("expected an array"));
+}
+
+#[test]
+fn regex_functions() {
+    assert_eq!(raw(r#"..focus[0].id | sub("^GER_"; "PRU_")"#), "PRU_a");
+    assert_eq!(
+        raw(r#""a_b_c" | sub("_"; " "), gsub("_"; " ")"#),
+        "a b_c|a b c"
+    );
+    assert_eq!(
+        raw(r#""a_b_c" | sub("_"; ""; "g"), gsub("B"; "x"; "i")"#),
+        "abc|a_x_c"
+    );
+    assert_eq!(raw(r#""abc" | sub("x"; "y")"#), "abc");
+    assert_eq!(
+        raw(r#""GER_x" | sub("(?<t>[A-Z]+)_"; "\(.t | ascii_downcase)-")"#),
+        "ger-x"
+    );
+    // Same results as jq 1.7.
+    assert_eq!(raw(r#""pp" | gsub("p"; "a", "b")"#), "aa|bb");
+    assert_eq!(raw(r#""ab" | gsub(""; "-"), gsub("^"; "x")"#), "-a-b-|xab");
+    assert_eq!(raw(r#""日本語" | gsub("本"; "-")"#), "日-語");
+    assert_eq!(
+        json(r#"..focus.id | capture("^(?<tag>[A-Z]{3})_(?<name>[ab])(?<z>z)?$")"#),
+        r#"{"tag":"GER","name":"a","z":null}|{"tag":"GER","name":"b","z":null}"#
+    );
+    assert_eq!(
+        json(r#""ab" | capture("(?<l>.)"; "g")"#),
+        r#"{"l":"a"}|{"l":"b"}"#
+    );
+    assert_eq!(raw(r#""a, b,c" | splits(", *")"#), "a|b|c");
+    assert_eq!(raw(r#""aXbxc" | splits("x"; "i")"#), "a|b|c");
+    assert_eq!(raw(r#"["" | splits("a")] | length"#), "1");
+    assert!(run_err(r#""a" | sub("("; "")"#).contains("sub: invalid regex"));
+    assert!(run_err(r#""a" | gsub("a"; 1)"#).contains("expected a string"));
+    assert!(run_err(r#"1 | splits("a")"#).contains("expected a string"));
+}

@@ -44,6 +44,21 @@ pdxq -r '[..focus.cost] | add' common/national_focus/germany.txt
 pdxq -s -r '[.[] | ..focus.id] | length' common/national_focus/
 ```
 
+## 表や JSON に書き出す
+
+```sh
+# フォーカスの ID・座標・コストの CSV（Excel などで開ける。項目がなければ空欄）
+pdxq -r '..focus | {id, x, y, cost} | @csv' common/national_focus/germany.txt -o focus.csv
+
+# 表示名も付けたタブ区切りの表
+pdxq --loc localisation/ -r '..focus | {id, name: .id | loc} | @tsv' common/national_focus/
+
+# 必要な項目だけの JSON（1 行に 1 件）
+pdxq -j -c '..focus | {id, cost}' common/national_focus/
+```
+
+`{ }` と `@csv` の詳しい説明は[クエリ言語](query.md#オブジェクトを組み立てる)にあります。
+
 ## 間違いを見つける
 
 ```sh
